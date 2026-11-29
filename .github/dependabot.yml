@@ -12,3 +12,6 @@ updates:
       mecha10-actions:
         patterns:
           - "mecha-industries/mecha10-actions*"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
