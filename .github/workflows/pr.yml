@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - id: scan
-        uses: mecha-industries/mecha10-actions/.github/actions/actionlint@v1.0.2
+        uses: mecha-industries/mecha10-actions/.github/actions/actionlint@main
         with:
           actionlint-version: "1.7.12"
 
@@ -112,7 +112,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: mecha-industries/mecha10-actions/.github/workflows/security-scan.yml@v1.0.2
+    uses: mecha-industries/mecha10-actions/.github/workflows/security-scan.yml@main
     secrets: inherit
     with:
       enable-vuln: false
@@ -130,7 +130,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: File or update CI failure ticket
-        uses: mecha-industries/mecha10-actions/.github/actions/ci-failure-ticket@v1.0.2
+        uses: mecha-industries/mecha10-actions/.github/actions/ci-failure-ticket@main
         with:
           workflow-name: "PR"
           linear-api-key: ${{ secrets.LINEAR_API_KEY }}
