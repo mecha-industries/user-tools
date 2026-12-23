@@ -13,17 +13,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # No test suite exists for these scripts (they're curled/piped straight
-  # into sh by end users), so a per-file syntax check against each script's
-  # own shebang is the cheapest real signal that they at least parse.
-  syntax-check:
+  required-checks:
+    name: Required checks
     if: github.event_name == 'pull_request'
-    name: Syntax check
     runs-on: arc-user-tools
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
+      - id: scan
+        uses: mecha-industries/mecha10-actions/.github/actions/actionlint@main
+        with:
+          actionlint-version: "1.7.12"
+
       - name: Check shell syntax (per-file shebang)
+        if: ${{ !cancelled() }}
         run: |
           set -e
           status=0
@@ -46,18 +50,8 @@ jobs:
           done
           exit "$status"
 
-  # Hard gate: these scripts run unreviewed on end users' machines via
-  # curl|sh, so a real shellcheck finding is a real risk. Installed from a
-  # pinned static release tarball (not a Marketplace action) so this job
-  # doesn't depend on anything outside this repo's own workflow file.
-  shellcheck:
-    if: github.event_name == 'pull_request'
-    name: shellcheck
-    runs-on: arc-user-tools
-    steps:
-      - uses: actions/checkout@v4
-
       - name: Install shellcheck
+        if: ${{ !cancelled() }}
         env:
           SHELLCHECK_VERSION: v0.11.0
         run: |
@@ -69,45 +63,14 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Run shellcheck
+        if: ${{ !cancelled() }}
         run: |
           set -e
           shellcheck --version
-          # Each script carries its own #!/bin/sh or #!/bin/bash shebang, and
-          # the tool infers dialect per-file from that -- no --shell override.
-          # -x follows `source` directives (see shellcheck source= comments)
-          # so sourced local libs are actually checked instead of just
-          # emitting an unresolved SC1091 info note.
           shellcheck -x scripts/*.sh
 
-  # Hard gate, matching every other repo's convention.
-  actionlint:
-    if: github.event_name == 'pull_request'
-    name: actionlint
-    runs-on: arc-user-tools
-    steps:
-      - uses: actions/checkout@v4
-
-      - id: scan
-        uses: mecha-industries/mecha10-actions/.github/actions/actionlint@main
-        with:
-          actionlint-version: "1.7.12"
-
       - name: Fail on actionlint findings
-        if: steps.scan.outputs.outcome == 'failure'
-        run: exit 1
-
-  # Lets branch protection require this single check instead of listing
-  # every job above by name (brittle - a renamed/added/removed job silently
-  # stops being enforced, or permanently blocks merge if a listed name no
-  # longer matches anything real).
-  required-checks:
-    name: Required checks
-    needs: [syntax-check, shellcheck, actionlint]
-    runs-on: arc-user-tools
-    if: always() && github.event_name == 'pull_request'
-    steps:
-      - name: Fail if any required job failed or was cancelled
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        if: ${{ !cancelled() && steps.scan.outputs.outcome == 'failure' }}
         run: exit 1
 
   security-scan:
