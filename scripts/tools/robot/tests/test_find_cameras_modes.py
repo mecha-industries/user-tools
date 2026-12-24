@@ -228,6 +228,14 @@ class TestConfigSuggestion(unittest.TestCase):
         config, note = fc.suggest_v4l2_config(cam, formats)
         self.assertIsNone(config)
         self.assertIn("no config suggested", note)
+        self.assertIn("none of this camera's reported pixel formats are accepted", note)
+
+    def test_suggested_config_is_none_with_distinct_message_when_driver_lists_no_formats(self):
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        config, note = fc.suggest_v4l2_config(cam, [])
+        self.assertIsNone(config)
+        self.assertIn("does not list its formats", note)
+        self.assertNotIn("none of this camera's reported pixel formats are accepted", note)
 
 
 FAKE_FFMPEG_NORMAL = """#!/usr/bin/env python3
@@ -259,6 +267,25 @@ import time
 time.sleep(30)
 """
 
+FAKE_FFMPEG_OTHER_ERROR = """#!/usr/bin/env python3
+import sys
+sys.stderr.write("[v4l2 @ 0x55] Could not set video params: Invalid argument\\n")
+sys.exit(1)
+"""
+
+FAKE_FFMPEG_INPUT_FORMAT_CHECK = """#!/usr/bin/env python3
+import sys
+ALLOWED = {"mjpeg", "yuyv422", "h264"}
+args = sys.argv[1:]
+value = None
+if "-input_format" in args:
+    value = args[args.index("-input_format") + 1]
+if value not in ALLOWED:
+    sys.stderr.write("No such input format: %s.\\n" % value)
+    sys.exit(22)
+sys.stderr.write("frame=   30 fps= 30 q=-1.0\\n")
+"""
+
 
 def _install_fake_ffmpeg(tmpdir, script_body):
     path = os.path.join(tmpdir, "ffmpeg")
@@ -276,6 +303,17 @@ def _run_scenario(name, script_body, seconds=1):
         cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
         fps, err = module.measure_fps(cam, seconds)
         return name, fps, err
+
+
+def _run_mode_scenario(pixel_format, seconds=1):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _install_fake_ffmpeg(tmpdir, FAKE_FFMPEG_INPUT_FORMAT_CHECK)
+        os.environ["PATH"] = tmpdir + os.pathsep + os.environ.get("PATH", "")
+        module = load_module()
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        mode = {"pixel_format": pixel_format, "width": 640, "height": 480, "fps": 30}
+        fps, err = module.measure_fps(cam, seconds, mode)
+        return pixel_format, fps, err
 
 
 class TestFrameIntervalRates(unittest.TestCase):
@@ -360,6 +398,7 @@ class TestMeasureFps(unittest.TestCase):
             ("permission_denied", FAKE_FFMPEG_PERMISSION, 1),
             ("no_frames", FAKE_FFMPEG_NO_FRAMES, 1),
             ("hang", FAKE_FFMPEG_HANG, 0),
+            ("other_error", FAKE_FFMPEG_OTHER_ERROR, 1),
         ]
         results = {}
         with concurrent.futures.ProcessPoolExecutor(max_workers=len(scenarios)) as pool:
@@ -382,6 +421,10 @@ class TestMeasureFps(unittest.TestCase):
 
         self.assertIsNone(results["hang"][0])
         self.assertIn("timed out", results["hang"][1])
+
+        self.assertIsNone(results["other_error"][0])
+        self.assertIn("Could not set video params", results["other_error"][1])
+        self.assertNotIn("no frames received", results["other_error"][1])
 
     def test_ffmpeg_not_found_reports_install_command(self):
         with mock.patch.object(fc.shutil, "which", return_value=None):
@@ -411,6 +454,52 @@ class TestMeasureFps(unittest.TestCase):
         self.assertIsNone(fps)
         self.assertIn("timed out", err)
         fake_proc.kill.assert_called()
+
+
+class TestInputFormatMapping(unittest.TestCase):
+    def test_measure_fps_maps_v4l2_fourcc_to_ffmpeg_input_format_name(self):
+        with concurrent.futures.ProcessPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(_run_mode_scenario, fourcc) for fourcc in ("MJPG", "YUYV", "H264")]
+            results = {}
+            for future in concurrent.futures.as_completed(futures, timeout=20):
+                fourcc, fps, err = future.result()
+                results[fourcc] = (fps, err)
+
+        self.assertEqual(results["MJPG"], (30.0, None))
+        self.assertEqual(results["YUYV"], (30.0, None))
+        self.assertEqual(results["H264"], (30.0, None))
+
+
+class TestQuietSuggestMode(unittest.TestCase):
+    def test_quiet_suggest_mode_returns_none_for_csi_cameras(self):
+        cam = {"id": "0", "device": "csi:0", "stable_path": None, "kind": "csi"}
+        self.assertIsNone(fc.quiet_suggest_mode(cam))
+
+    def test_quiet_suggest_mode_returns_source_for_usb_camera_with_good_formats(self):
+        fake_ioctl = make_fake_ioctl(FAKE_FORMATS)
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None, "kind": "usb"}
+        with mock.patch.object(fc.os, "open", return_value=3), mock.patch.object(fc.os, "close"), mock.patch.object(
+            fc.fcntl, "ioctl", side_effect=fake_ioctl
+        ):
+            mode = fc.quiet_suggest_mode(cam)
+        self.assertIsNotNone(mode)
+        self.assertEqual(mode["pixel_format"], "MJPG")
+
+    def test_quiet_suggest_mode_returns_none_when_driver_lists_no_formats(self):
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None, "kind": "usb"}
+
+        def fake_ioctl(fd, request, buf):
+            if request == fc.VIDIOC_QUERYCAP:
+                return struct.pack(fc.CAPABILITY_FMT, b"fake", b"fake cam", b"usb-0", 1, fc.V4L2_CAP_VIDEO_CAPTURE, 0, b"\x00" * 12)
+            if request == fc.VIDIOC_ENUM_FMT:
+                raise OSError(fc.errno.EINVAL, "no more formats")
+            raise AssertionError("unexpected ioctl")
+
+        with mock.patch.object(fc.os, "open", return_value=3), mock.patch.object(fc.os, "close"), mock.patch.object(
+            fc.fcntl, "ioctl", side_effect=fake_ioctl
+        ):
+            mode = fc.quiet_suggest_mode(cam)
+        self.assertIsNone(mode)
 
 
 if __name__ == "__main__":

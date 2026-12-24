@@ -77,6 +77,7 @@ FRMSIZE_FMT = "<III24s8s"
 FRMIVAL_FMT = "<IIIII24s8s"
 
 NODE_PIXEL_FORMATS = ("MJPG", "YUYV", "H264")
+FOURCC_TO_FFMPEG_INPUT_FORMAT = {"MJPG": "mjpeg", "YUYV": "yuyv422", "H264": "h264"}
 TARGET_FPS = 30
 MIN_GOOD_FPS = 25
 PREFERRED_MAX_AREA = 1280 * 720
@@ -340,6 +341,22 @@ def print_modes_full(formats):
 
 
 def suggest_v4l2_config(cam, formats):
+    device_note = None
+    if cam.get("stable_path"):
+        device_path = cam["stable_path"]
+    else:
+        device_path = cam["device"]
+        device_note = (
+            f"note: {cam['device']} can change across reboots - no /dev/v4l/by-id path was found for this "
+            "camera, so this suggestion uses the unstable device path"
+        )
+
+    if not formats:
+        message = "no config suggested: this driver does not list its formats"
+        if device_note:
+            message = f"{message}; {device_note}"
+        return None, message
+
     candidates = []
     for fmt in formats:
         if fmt["fourcc"] not in NODE_PIXEL_FORMATS:
@@ -354,16 +371,6 @@ def suggest_v4l2_config(cam, formats):
                     continue
             fps = best_size_fps(size)
             candidates.append({"fourcc": fmt["fourcc"], "width": width, "height": height, "fps": fps, "area": width * height})
-
-    device_note = None
-    if cam.get("stable_path"):
-        device_path = cam["stable_path"]
-    else:
-        device_path = cam["device"]
-        device_note = (
-            f"note: {cam['device']} can change across reboots - no /dev/v4l/by-id path was found for this "
-            "camera, so this suggestion uses the unstable device path"
-        )
 
     if not candidates:
         message = (
@@ -431,7 +438,8 @@ def measure_fps(cam, seconds, mode=None):
         device = cam["stable_path"] or cam["device"]
         cmd = [ffmpeg, "-nostdin"]
         if mode:
-            cmd += ["-input_format", mode["pixel_format"], "-video_size", f"{mode['width']}x{mode['height']}", "-framerate", str(mode["fps"])]
+            input_format = FOURCC_TO_FFMPEG_INPUT_FORMAT.get(mode["pixel_format"], mode["pixel_format"].lower())
+            cmd += ["-input_format", input_format, "-video_size", f"{mode['width']}x{mode['height']}", "-framerate", str(mode["fps"])]
         cmd += ["-f", "v4l2", "-i", device, "-t", str(seconds), "-f", "null", "-"]
 
     proc = None
@@ -463,8 +471,26 @@ def measure_fps(cam, seconds, mode=None):
     frame_matches = re.findall(r"frame=\s*(\d+)", err)
     last_frame_count = int(frame_matches[-1]) if frame_matches else 0
     if last_frame_count == 0:
+        if proc.returncode not in (0, None):
+            last_line = next((line.strip() for line in reversed(err.strip().splitlines()) if line.strip()), None)
+            if last_line:
+                return None, f"ffmpeg exited with an error: {last_line}"
+            return None, f"ffmpeg exited with an error (exit code {proc.returncode}) and sent no frames"
         return None, "no frames received from camera"
     return last_frame_count / seconds, None
+
+
+def quiet_suggest_mode(cam):
+    if cam["kind"] != "usb" or sys.platform == "darwin":
+        return None
+    device = cam["stable_path"] or cam["device"]
+    formats, err = enumerate_v4l2_modes(device)
+    if err:
+        return None
+    config, _note = suggest_v4l2_config(cam, formats)
+    if config is None:
+        return None
+    return config["source"]
 
 
 def read_text(path):
@@ -748,11 +774,19 @@ def main():
                 print(f"  [{cam['id']}] measuring frame rate is not supported for CSI cameras")
                 continue
             mode = suggested_modes.get(cam["id"])
+            if mode is None and not args.modes:
+                mode = quiet_suggest_mode(cam)
             if mode and all(k in mode for k in ("pixel_format", "width", "height", "fps")):
                 print(f"  [{cam['id']}] measuring for {args.measure_seconds}s (mode: {mode['pixel_format']} {mode['width']}x{mode['height']}@{mode['fps']})...")
             else:
                 mode = None
-                print(f"  [{cam['id']}] measuring for {args.measure_seconds}s...")
+                if args.modes:
+                    print(f"  [{cam['id']}] measuring for {args.measure_seconds}s...")
+                else:
+                    print(
+                        f"  [{cam['id']}] measuring for {args.measure_seconds}s "
+                        "(using the camera's default mode - no mode could be suggested)..."
+                    )
             fps, err = measure_fps(cam, args.measure_seconds, mode)
             if err:
                 print(f"    could not measure: {err}")
