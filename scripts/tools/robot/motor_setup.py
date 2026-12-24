@@ -16,13 +16,17 @@ differ by board/kernel - it always drives an explicit idle level itself
 before, between and after every pulse, and again as the very last thing it
 does on every exit path.
 
-A stop signal (SIGINT/SIGTERM/SIGHUP) is handled within a short, bounded
-window: the three signals are only ever blocked around the brief moment a
-gpioset child is spawned and recorded, so a motor can stay driven for at most
-that window (well under 100ms) before shutdown begins. Once shutdown starts,
-the three stop signals are blocked for its duration so a second signal cannot
-interrupt it; the first signal received decides the process exit code
-(130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP).
+A stop signal (SIGINT/SIGTERM/SIGHUP) is handled within a bounded window: the
+three signals are only ever blocked around the brief moment a gpioset child
+is spawned and recorded (well under 100ms), and around stopping a running
+gpioset (SIGTERM, then SIGKILL if it hasn't exited within SETTER_STOP_TIMEOUT
+seconds). So a motor can stay driven for at most that spawn window, plus up
+to 2 * SETTER_STOP_TIMEOUT seconds (currently 4 seconds, since
+SETTER_STOP_TIMEOUT is 2.0) while the gpioset actually driving it is
+confirmed stopped, before idle levels are set.
+Once shutdown starts, the three stop signals are blocked for its duration so
+a second signal cannot interrupt it; the first signal received decides the
+process exit code (130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP).
 
 Usage:
   motor_setup.py --board viam
@@ -118,26 +122,32 @@ class GpioSetter:
 
     def _stop_proc(self):
         proc = self.proc
-        self.proc = None
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            proc.wait(timeout=SETTER_STOP_TIMEOUT)
+        if proc.poll() is not None:
+            self.proc = None
             return
-        except subprocess.TimeoutExpired:
-            pass
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            proc.wait(timeout=SETTER_STOP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            pass
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=SETTER_STOP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    proc.wait(timeout=SETTER_STOP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    pass
+            if self.proc is proc:
+                self.proc = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     def stop(self):
         self._stop_proc()

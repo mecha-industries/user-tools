@@ -1,4 +1,5 @@
 import concurrent.futures
+import importlib.util
 import json
 import os
 import pty
@@ -8,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -15,6 +17,13 @@ from gpio_fakes import install_fakes
 
 ROBOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOTOR_SETUP_PY = os.path.join(ROBOT_DIR, "motor_setup.py")
+
+
+def _load_motor_setup_module():
+    spec = importlib.util.spec_from_file_location("motor_setup_under_test", MOTOR_SETUP_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 L298N_PINS = [12, 17, 18, 22, 23, 27]
 PORT_A = {"in1": 17, "in2": 27, "enable": 18}
@@ -226,25 +235,27 @@ class TestWheelDirectionCombinations(unittest.TestCase):
 
 
 class TestNoneMovedAndCollisions(unittest.TestCase):
-    def test_none_moved_offers_retry_then_likely_causes_and_no_config(self):
-        rc, lines, text, ok_children = run_identify_both(
-            port_a_answer=("none", None), port_b_answer=("right", "forward")
-        )
-        self.assertNotEqual(rc, 0)
-        self.assertIn("Retry the pulse", text)
-        self.assertIn("Likely causes", text.replace("likely causes:", "Likely causes:"))
-        self.assertIn("no config printed", text)
-        self.assertIn("--hold-high", text)
-        self.assertTrue(ok_children)
+    def test_none_moved_and_same_wheel_twice_cases_in_parallel(self):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            none_moved_future = pool.submit(
+                run_identify_both, port_a_answer=("none", None), port_b_answer=("right", "forward")
+            )
+            same_wheel_future = pool.submit(
+                run_identify_both, port_a_answer=("left", "forward"), port_b_answer=("left", "forward")
+            )
+            rc, lines, text, ok_children = none_moved_future.result()
+            self.assertNotEqual(rc, 0)
+            self.assertIn("Retry the pulse", text)
+            self.assertIn("Likely causes", text.replace("likely causes:", "Likely causes:"))
+            self.assertIn("no config printed", text)
+            self.assertIn("--hold-high", text)
+            self.assertTrue(ok_children)
 
-    def test_same_wheel_twice_prints_no_config(self):
-        rc, lines, text, ok_children = run_identify_both(
-            port_a_answer=("left", "forward"), port_b_answer=("left", "forward")
-        )
-        self.assertNotEqual(rc, 0)
-        self.assertIn("no config printed", text)
-        self.assertNotIn('"type": "l298n"', text)
-        self.assertTrue(ok_children)
+            rc, lines, text, ok_children = same_wheel_future.result()
+            self.assertNotEqual(rc, 0)
+            self.assertIn("no config printed", text)
+            self.assertNotIn('"type": "l298n"', text)
+            self.assertTrue(ok_children)
 
 
 class TestSignalDuringPulseAndQuestion(unittest.TestCase):
@@ -304,13 +315,12 @@ class TestLibgpiodVersionDispatch(unittest.TestCase):
                 runner.close()
             return lines
 
-    def test_v1_syntax_accepted(self):
-        lines = self._probe(1)
-        self.assertTrue(len(lines) >= 1)
-
-    def test_v2_syntax_accepted(self):
-        lines = self._probe(2)
-        self.assertTrue(len(lines) >= 1)
+    def test_v1_and_v2_syntax_accepted(self):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            v1_future = pool.submit(self._probe, 1)
+            v2_future = pool.submit(self._probe, 2)
+            self.assertTrue(len(v1_future.result()) >= 1)
+            self.assertTrue(len(v2_future.result()) >= 1)
 
 
 class TestNotInteractive(unittest.TestCase):
@@ -453,18 +463,14 @@ class TestStopSignalRace(unittest.TestCase):
             finally:
                 runner.close()
 
-    def _run_pair_many(self, sig_pair, reps=20):
+    def test_sighup_and_sigint_then_sigterm_20_times_each(self):
+        sig_pairs = [(signal.SIGHUP, signal.SIGTERM), (signal.SIGINT, signal.SIGTERM)]
+        jobs = [sig_pair for sig_pair in sig_pairs for _ in range(20)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            results = list(pool.map(lambda _: self._run_one(sig_pair), range(reps)))
-        for i, (ok_pins, ok_children) in enumerate(results):
+            results = list(pool.map(self._run_one, jobs))
+        for i, ((ok_pins, ok_children), sig_pair) in enumerate(zip(results, jobs)):
             self.assertTrue(ok_pins, f"run {i}: pins not left idle after {sig_pair}")
             self.assertTrue(ok_children, f"run {i}: a gpioset child survived after {sig_pair}")
-
-    def test_sighup_then_sigterm_20_times(self):
-        self._run_pair_many((signal.SIGHUP, signal.SIGTERM))
-
-    def test_sigint_then_sigterm_20_times(self):
-        self._run_pair_many((signal.SIGINT, signal.SIGTERM))
 
 
 BURST_FAKE_GPIOSET = """#!/usr/bin/env python3
@@ -593,10 +599,56 @@ class TestSignalBurstMatrix(unittest.TestCase):
             for dl in (0, 0.1)
             for _ in range(2)
         ]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             results = list(pool.map(_burst_run_one, jobs))
         bad = [r for r in results if r != "ok"]
         self.assertEqual(bad, [], f"results: {results}")
+
+
+class TestStopProcKeepsProcUntilConfirmedDead(unittest.TestCase):
+    def test_signal_during_stop_proc_only_fires_after_old_gpioset_is_dead(self):
+        module = _load_motor_setup_module()
+        module.SETTER_STOP_TIMEOUT = 0.3
+
+        old_proc = subprocess.Popen(
+            ["sh", "-c", "trap : TERM; sleep 5"],
+            start_new_session=True,
+        )
+        setter = module.GpioSetter("fake-chip", 2)
+        setter.proc = old_proc
+
+        fired = []
+        old_handler = signal.getsignal(signal.SIGTERM)
+
+        def handler(signum, frame):
+            fired.append(old_proc.poll())
+
+        signal.signal(signal.SIGTERM, handler)
+        try:
+            def send_signal_mid_stop():
+                time.sleep(0.1)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            sender = threading.Thread(target=send_signal_mid_stop)
+            sender.start()
+            setter._stop_proc()
+            sender.join(timeout=5)
+            deadline = time.time() + 2
+            while not fired and time.time() < deadline:
+                time.sleep(0.01)
+
+            self.assertTrue(fired, "SIGTERM sent mid-_stop_proc never reached the handler")
+            self.assertIsNotNone(
+                fired[0],
+                "signal handler ran while the previous gpioset was still alive - "
+                "a motor could have been left driven",
+            )
+            self.assertIsNone(setter.proc)
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
+            if old_proc.poll() is None:
+                os.killpg(old_proc.pid, signal.SIGKILL)
+                old_proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
