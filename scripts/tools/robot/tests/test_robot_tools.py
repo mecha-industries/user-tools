@@ -19,7 +19,7 @@ def load_module(filename, modname):
 
 
 find_port = load_module("find_port.py", "robot_find_port")
-imu_test = load_module("imu-test.py", "robot_imu_test")
+imu_test = load_module("imu_test.py", "robot_imu_test")
 servo_test = load_module("servo_test.py", "robot_servo_test")
 servo_calibrate = load_module("servo_calibrate.py", "robot_servo_calibrate")
 find_cameras = load_module("find_cameras.py", "robot_find_cameras")
@@ -81,8 +81,10 @@ class TestI2CDecoding(unittest.TestCase):
 class TestPwmCleanupOnFailedStart(unittest.TestCase):
     def test_second_channel_failure_stops_first(self):
         chan1 = mock.Mock()
-        chan1.start.return_value = None
+        chan1.started = False
+        chan1.start.side_effect = lambda: setattr(chan1, "started", True)
         chan2 = mock.Mock()
+        chan2.started = False
         chan2.start.side_effect = servo_test.PwmError("busy")
 
         with self.assertRaises(servo_test.PwmError):
@@ -93,7 +95,11 @@ class TestPwmCleanupOnFailedStart(unittest.TestCase):
 
     def test_all_channels_start_when_none_fail(self):
         chan1 = mock.Mock()
+        chan1.started = False
+        chan1.start.side_effect = lambda: setattr(chan1, "started", True)
         chan2 = mock.Mock()
+        chan2.started = False
+        chan2.start.side_effect = lambda: setattr(chan2, "started", True)
         started = servo_test.start_channels([chan1, chan2])
         self.assertEqual(started, [chan1, chan2])
         chan1.stop.assert_not_called()
@@ -103,6 +109,39 @@ class TestPwmCleanupOnFailedStart(unittest.TestCase):
         channel = servo_calibrate.PwmChannel(chip=0, channel=0)
         self.assertFalse(channel.started)
         channel.stop()
+
+
+class FakeChannel:
+    def __init__(self, raise_after_started=None):
+        self.started = False
+        self._raise_after_started = raise_after_started
+        self.stop_calls = 0
+
+    def start(self):
+        self.started = True
+        if self._raise_after_started is not None:
+            raise self._raise_after_started
+
+    def stop(self):
+        self.stop_calls += 1
+        self.started = False
+
+
+class TestStartChannelsSignalBetweenStartAndRecording(unittest.TestCase):
+    def test_channel_interrupted_right_after_start_succeeds_is_still_stopped(self):
+        chan1 = FakeChannel()
+        chan2 = FakeChannel(raise_after_started=servo_test.Terminated(130))
+        chan3 = FakeChannel()
+
+        with self.assertRaises(servo_test.Terminated):
+            servo_test.start_channels([chan1, chan2, chan3])
+
+        self.assertFalse(chan1.started)
+        self.assertEqual(chan1.stop_calls, 1)
+        self.assertFalse(chan2.started)
+        self.assertEqual(chan2.stop_calls, 1)
+        self.assertFalse(chan3.started)
+        self.assertEqual(chan3.stop_calls, 0)
 
 
 def _make_fake_channel(module, chip_dir, chip=0, channel=0, pre_exported=False):

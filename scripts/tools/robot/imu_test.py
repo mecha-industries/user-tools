@@ -8,9 +8,9 @@ dependency, standard library only. Requires I2C enabled on the Pi (`dtparam=i2c_
 `i2c-test.sh` first to confirm the device is seen and on the expected bus/address.
 
 Usage:
-    ./scripts/tools/robot/imu-test.py
-    ./scripts/tools/robot/imu-test.py --bus 1 --address 0x68 --rate 10 --duration 5
-    ./scripts/tools/robot/imu-test.py --duration 0   # run until Ctrl+C
+    ./scripts/tools/robot/imu_test.py
+    ./scripts/tools/robot/imu_test.py --bus 1 --address 0x68 --rate 10 --duration 5
+    ./scripts/tools/robot/imu_test.py --duration 0   # run until Ctrl+C
 """
 
 import argparse
@@ -75,7 +75,7 @@ def main():
     args = p.parse_args()
 
     if not sys.platform.startswith("linux"):
-        print("error: imu-test.py only works on Linux (needs /dev/i2c-N) - run it on the robot's Pi", file=sys.stderr)
+        print("error: imu_test.py only works on Linux (needs /dev/i2c-N) - run it on the robot's Pi", file=sys.stderr)
         sys.exit(1)
 
     try:

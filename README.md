@@ -61,40 +61,31 @@ mecha10-launcher start
 
 ## Robot Setup & Diagnostic Tools
 
-Run any tool below with one command, on a brand-new Pi, Mac, or Linux PC — no clone required:
+Clone the repo, then run any tool below from the repo root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh | sh -s -- <tool> [args...]
+git clone https://github.com/mecha-industries/user-tools.git && cd user-tools
 ```
 
-Run `... | sh -s -- list` with no tool name to print this same list from the command line.
-Hyphens or underscores and an optional `.py`/`.sh` both work (`find-port`, `find_port`,
-`find_port.py` all resolve to the same tool).
+A fresh Raspberry Pi OS install may need `sudo apt install -y git` first.
 
 | Tool | Example command | Description |
 |------|------------------|-------------|
-| `first-boot` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- first-boot my-robot-01` | Full first-time provisioning of a fresh Raspberry Pi OS install |
-| `robot-info` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- robot-info` | Read-only system/hardware report, never drives any hardware |
-| `find-port` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- find-port` | Find which USB serial port a device just landed on |
-| `find-cameras` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- find-cameras` | List cameras and save a test image from each |
-| `i2c-test` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- i2c-test` | Scan an I2C bus and report detected devices |
-| `imu-test` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- imu-test` | Read live accelerometer/gyro/temperature data from an MPU6050 IMU |
-| `gpio-test` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- gpio-test --board viam` | Cycle GPIO motor-control pins for wiring/driver-board debugging |
-| `servo-test` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- servo-test` | Sweep a servo through min/mid/max pulse widths over hardware PWM |
-| `servo-calibrate` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- servo-calibrate --chip 0 --channel 0` | Interactively find a servo's safe min/max/centre pulse widths |
-| `wifi-update` | `curl -fsSL https://raw.githubusercontent.com/mecha-industries/user-tools/main/scripts/run.sh \| sh -s -- wifi-update --mode ssh ...` | Update a robot's wifi over SSH or via a first-boot bootfs job |
+| `first-boot` | `sudo bash scripts/tools/robot/first-boot.sh my-robot-01` | Full first-time provisioning of a fresh Raspberry Pi OS install |
+| `robot-info` | `python3 scripts/tools/robot/robot_info.py` | Read-only system/hardware report, never drives any hardware |
+| `find-port` | `python3 scripts/tools/robot/find_port.py` | Find which USB serial port a device just landed on |
+| `find-cameras` | `python3 scripts/tools/robot/find_cameras.py --modes --measure-fps` | List cameras and save a test image from each; also lists modes with `--modes` and measures frame rate with `--measure-fps` |
+| `i2c-test` | `bash scripts/tools/robot/i2c-test.sh` | Scan an I2C bus and report detected devices |
+| `imu-test` | `python3 scripts/tools/robot/imu_test.py` | Read live accelerometer/gyro/temperature data from an MPU6050 IMU |
+| `gpio-test` | `bash scripts/tools/robot/gpio-test.sh --board viam` | Cycle GPIO motor-control pins for wiring/driver-board debugging |
+| `servo-test` | `python3 scripts/tools/robot/servo_test.py` | Sweep a servo through min/mid/max pulse widths over hardware PWM |
+| `servo-calibrate` | `python3 scripts/tools/robot/servo_calibrate.py --chip 0 --channel 0` | Interactively find a servo's safe min/max/centre pulse widths |
+| `motor-setup` | `python3 scripts/tools/robot/motor_setup.py --board viam` | Finds which motor is on which driver port and which direction it spins, then prints the config |
+| `wifi-update` | `bash scripts/tools/robot/wifi-update.sh --mode ssh ...` | Update a robot's wifi over SSH or via a first-boot bootfs job |
 
 Run any tool with `--help` for its full flags and options. **Motor and servo tools (`gpio-test`,
-`servo-test`, `servo-calibrate`) drive real hardware — lift the robot's wheels off the ground
-before running them.**
-
-`MECHA10_TOOLS_REF` selects which branch/tag of this repo `run.sh` downloads tools from
-(default `main`) — set it after the pipeline, same as any other variable here:
-`curl -fsSL .../run.sh | MECHA10_TOOLS_REF=my-branch sh -s -- <tool>`.
-
-> `wifi-update` currently sources a shared library file from this repo (`scripts/lib/`) and
-> will not run standalone via `run.sh` until a follow-up inlines that dependency into the
-> script itself.
+`servo-test`, `servo-calibrate`, `motor-setup`) drive real hardware — lift the robot's wheels off
+the ground before running them.**
 
 ## Maintainers
 

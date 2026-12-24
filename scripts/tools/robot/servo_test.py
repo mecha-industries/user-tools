@@ -161,8 +161,11 @@ def start_channels(channels):
     started = []
     try:
         for ch in channels:
-            ch.start()
-            started.append(ch)
+            try:
+                ch.start()
+            finally:
+                if ch.started:
+                    started.append(ch)
     except BaseException:
         stop_all(started)
         raise
