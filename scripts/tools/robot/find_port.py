@@ -95,17 +95,18 @@ def read_sysfs(path):
 
 
 def check_openable(dev_path):
-    try:
-        fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
-        os.close(fd)
-        return True, None
-    except PermissionError:
-        group = "dialout" if sys.platform.startswith("linux") else None
+    if not os.access(dev_path, os.R_OK | os.W_OK):
+        group = None
+        try:
+            import grp
+            st = os.stat(dev_path)
+            group = grp.getgrgid(st.st_gid).gr_name
+        except (OSError, KeyError, ImportError):
+            group = None
         if group:
-            return False, f"permission denied opening {dev_path} - add your user to the {group} group: sudo usermod -aG {group} $USER"
-        return False, f"permission denied opening {dev_path}"
-    except OSError as e:
-        return False, f"could not open {dev_path}: {e}"
+            return False, f"permission denied accessing {dev_path} - add your user to the {group} group: sudo usermod -aG {group} $USER"
+        return False, f"permission denied accessing {dev_path}"
+    return True, None
 
 
 def report_port(dev_path):
@@ -159,6 +160,9 @@ def main():
         input("Unplug the device now, then press Enter...")
     except KeyboardInterrupt:
         print("\nAborted.")
+        sys.exit(1)
+    except EOFError:
+        print("\nAborted: no input available.")
         sys.exit(1)
 
     time.sleep(0.5)
