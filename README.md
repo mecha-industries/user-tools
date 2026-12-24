@@ -17,12 +17,12 @@ Variables go *after* the pipeline, on the `sh` side: `curl` only reads its own e
 variable set before `curl` never reaches the `sh` the pipe hands it to.
 
 ```bash
-curl -fsSL https://mecha.industries/api/install.sh | MECHA10_VERSION=0.2.4 sh
+curl -fsSL https://mecha.industries/api/install.sh | MECHA10_VERSION=5.4.1 sh
 curl -fsSL https://mecha.industries/api/install.sh | MECHA10_INSTALL_DIR=/usr/local/bin sh
 curl -fsSL https://mecha.industries/api/install.sh | MECHA10_API_URL=https://mecha.industries/api sh
 ```
 
-Supported platforms: macOS (Apple Silicon or Intel), Linux (x86_64 or aarch64).
+Supported platforms: macOS (Apple Silicon), Linux x86_64.
 
 ## Install the Launcher
 
@@ -35,30 +35,29 @@ curl -fsSL https://mecha.industries/api/install-launcher.sh | sh
 Same rule applies — variables go after the pipeline, on the `sh` side:
 
 ```bash
-curl -fsSL https://mecha.industries/api/install-launcher.sh | MECHA10_VERSION=0.2.4 sh
 curl -fsSL https://mecha.industries/api/install-launcher.sh | MECHA10_NO_SERVICE=1 sh
 curl -fsSL https://mecha.industries/api/install-launcher.sh | MECHA10_API_URL=https://mecha.industries/api sh
 ```
 
-To install over SSH instead of running the curl one-liner directly on the robot (requires
-`sshpass`: `brew install sshpass` on macOS, `apt install sshpass` on Linux):
+To install over SSH instead of running the curl one-liner directly on the robot, clone this
+repo first — `--mode ssh` runs `./scripts/install-launcher.sh` from a local checkout, not via
+`curl | sh` (requires `sshpass`: `brew install sshpass` on macOS, `apt install sshpass` on
+Linux):
 
 ```bash
+git clone https://github.com/mecha-industries/user-tools.git
+cd user-tools
 ./scripts/install-launcher.sh --mode ssh --host 192.168.1.50 --ssh-password secret123
 ```
 
 Supported platforms: Linux x86_64, Linux aarch64 (Pi 5).
 
-After installing, on the robot itself:
+After installing, on the robot itself, **start** the launcher (runs an interactive setup the
+first time — login, project, robot ID):
 
-1. **Login** (device-code flow, works headlessly — no dev machine or `scp` required):
-   ```bash
-   mecha10 auth login
-   ```
-2. **Start** (runs an interactive setup the first time — login, project, robot ID):
-   ```bash
-   mecha10-launcher start
-   ```
+```bash
+mecha10-launcher start
+```
 
 ## Robot Setup & Diagnostic Tools
 

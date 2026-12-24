@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -97,6 +98,30 @@ def run_sh_with(shell, args, base_url, ref="main", env_extra=None, stdin=subproc
         stderr=subprocess.PIPE,
         timeout=timeout,
     )
+
+
+def wait_until_removed(path, timeout=2.5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not path.exists():
+            return True
+        time.sleep(0.05)
+    return not path.exists()
+
+
+def pgid_has_no_processes(pgid, timeout=2.5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return True
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return True
+    return False
 
 
 SHELLS = ["sh", "dash", "bash"]
@@ -222,7 +247,7 @@ class RunShTests(unittest.TestCase):
             result = run_sh_with("sh", ["robot-info"], server.base_url)
             self.assertEqual(result.returncode, 0, result.stderr)
             tmp_path = Path(result.stdout.decode().strip())
-            self.assertFalse(tmp_path.parent.exists())
+            self.assertTrue(wait_until_removed(tmp_path.parent), "temp dir was not removed within 2.5s")
 
     def test_cleanup_removes_tmp_dir_after_failure(self):
         files = real_tool_files()
@@ -231,7 +256,7 @@ class RunShTests(unittest.TestCase):
             result = run_sh_with("sh", ["robot-info"], server.base_url)
             self.assertEqual(result.returncode, 1)
             tmp_path = Path(result.stdout.decode().strip())
-            self.assertFalse(tmp_path.parent.exists())
+            self.assertTrue(wait_until_removed(tmp_path.parent), "temp dir was not removed within 2.5s")
 
 MARKER_NAME = "CLEANUP_RAN"
 HANDLER_EXIT_CODE = 77
@@ -255,6 +280,22 @@ BASH_TOOL_INT_TRAP = (
     b"trap 'touch \"$DIR/%s\"; exit 77' INT\n"
     b'echo "$0"\n'
     b"sleep 30\n"
+) % MARKER_NAME.encode()
+
+BASH_TOOL_TERM_HUP_TRAP = (
+    b"#!/bin/bash\n"
+    b"DIR=$(dirname \"$0\")\n"
+    b"trap 'touch \"$DIR/%s\"; exit 77' TERM HUP\n"
+    b'echo "$0"\n'
+    # A plain foreground `sleep 30` defers bash's own trap until that
+    # external command returns -- the same bash behaviour the old
+    # runner-side `forward_term` trap had to contend with. A real tool
+    # doesn't block like that (a Python tool's signal handler interrupts
+    # its own blocking call directly); `wait` on a backgrounded sleep is
+    # what makes this fixture's trap fire immediately like a real tool's
+    # would, instead of only after 30s.
+    b"sleep 30 &\n"
+    b"wait $!\n"
 ) % MARKER_NAME.encode()
 
 
@@ -301,88 +342,127 @@ class RunShProcessGroupSignalTests(unittest.TestCase):
                 time.sleep(0.5)
                 pgid = os.getpgid(proc.pid)
                 os.killpg(pgid, sig)
-                proc.wait(timeout=10)
+                proc.wait(timeout=20)
                 self.assertEqual(
                     proc.returncode,
                     HANDLER_EXIT_CODE,
                     "tool's own cleanup/handler did not run before the runner exited "
                     "(stderr=%r)" % proc.stderr.read(),
                 )
-                self.assertFalse(tmp_path.parent.exists(), "temp dir was not removed")
+                self.assertTrue(wait_until_removed(tmp_path.parent), "temp dir was not removed")
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
 
     def test_group_sigint_stops_python_tool_relying_on_keyboardinterrupt(self):
-        for shell in self.shells:
-            with self.subTest(shell=shell):
-                self._assert_group_signal_stops_tool(
-                    shell, PY_TOOL_KEYBOARDINTERRUPT, signal.SIGINT
+        with ThreadPoolExecutor(max_workers=len(self.shells)) as pool:
+            futures = [
+                pool.submit(
+                    self._assert_group_signal_stops_tool,
+                    shell,
+                    PY_TOOL_KEYBOARDINTERRUPT,
+                    signal.SIGINT,
                 )
+                for shell in self.shells
+            ]
+            for shell, future in zip(self.shells, futures):
+                with self.subTest(shell=shell):
+                    future.result()
 
     def test_group_sigint_stops_bash_tool_with_int_trap(self):
         files = real_tool_files()
         files["/main/scripts/tools/robot/i2c-test.sh"] = BASH_TOOL_INT_TRAP
-        for shell in self.shells:
-            with self.subTest(shell=shell):
-                with FakeOriginServer(files) as server:
-                    proc = self._start_in_new_session(shell, "i2c-test", server.base_url)
-                    try:
-                        tmp_line = proc.stdout.readline()
-                        tmp_path = Path(tmp_line.decode().strip())
-                        time.sleep(0.5)
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGINT)
-                        proc.wait(timeout=10)
-                        self.assertEqual(
-                            proc.returncode,
-                            HANDLER_EXIT_CODE,
-                            "bash tool's own INT trap did not run before the runner "
-                            "exited (stderr=%r)" % proc.stderr.read(),
-                        )
-                        self.assertFalse(tmp_path.parent.exists(), "temp dir was not removed")
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                            proc.wait()
 
-    def test_sigterm_sent_only_to_runner_eventually_cleans_up(self):
-        # run.sh now runs the tool in the foreground (no `&`), which is what
-        # fixes group-delivered Ctrl+C for every shell/tool combination (see
-        # the group-SIGINT tests above). The known trade-off: a shell's trap
-        # for a signal sent to *only* the runner's own pid (not the whole
-        # process group a terminal would signal) does not preempt a blocking
-        # foreground external command in dash or bash -- it is deferred until
-        # that command returns control to the shell. forward_term still runs
-        # at that point and tears things down; this test only pins "it is not
-        # lost forever", not "it is instant", since the latter is not
-        # achievable without reintroducing the `&` that breaks Ctrl+C.
+        def run_for(shell):
+            with FakeOriginServer(files) as server:
+                proc = self._start_in_new_session(shell, "i2c-test", server.base_url)
+                try:
+                    tmp_line = proc.stdout.readline()
+                    tmp_path = Path(tmp_line.decode().strip())
+                    time.sleep(0.5)
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGINT)
+                    proc.wait(timeout=20)
+                    self.assertEqual(
+                        proc.returncode,
+                        HANDLER_EXIT_CODE,
+                        "bash tool's own INT trap did not run before the runner "
+                        "exited (stderr=%r)" % proc.stderr.read(),
+                    )
+                    self.assertTrue(wait_until_removed(tmp_path.parent), "temp dir was not removed")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+        with ThreadPoolExecutor(max_workers=len(self.shells)) as pool:
+            futures = {shell: pool.submit(run_for, shell) for shell in self.shells}
+            for shell, future in futures.items():
+                with self.subTest(shell=shell):
+                    future.result()
+
+    def _assert_runner_only_signal_reaches_tool(self, shell, sig):
+        # run.sh now hands the process over to the tool with `exec`, so a
+        # signal sent only to the runner's own pid lands on the tool
+        # directly (same pid, no shell left in between to hold it). A
+        # detached background watcher -- forked before the exec, immune to
+        # INT/TERM/HUP itself -- polls for the runner pid to disappear and
+        # then removes TMP_DIR, so cleanup no longer depends on a shell
+        # EXIT trap that `exec` would never let run.
         files = real_tool_files()
-        files["/main/scripts/tools/robot/robot_info.py"] = (
-            b"import pathlib, sys, time\n"
-            b"print(sys.argv[0]); sys.stdout.flush()\n"
-            b"for _ in range(20):\n"
-            b"    time.sleep(0.2)\n"
-        )
-        for shell in self.shells:
-            with self.subTest(shell=shell):
-                with FakeOriginServer(files) as server:
-                    proc = self._start_in_new_session(shell, "robot-info", server.base_url)
-                    try:
-                        tmp_line = proc.stdout.readline()
-                        tmp_path = Path(tmp_line.decode().strip())
-                        time.sleep(0.2)
-                        proc.send_signal(signal.SIGTERM)
-                        proc.wait(timeout=15)
-                        self.assertFalse(
-                            tmp_path.parent.exists(),
-                            "temp dir survives after SIGTERM to the runner alone",
-                        )
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                            proc.wait()
+        files["/main/scripts/tools/robot/i2c-test.sh"] = BASH_TOOL_TERM_HUP_TRAP
+        with FakeOriginServer(files) as server:
+            proc = self._start_in_new_session(shell, "i2c-test", server.base_url)
+            try:
+                tmp_line = proc.stdout.readline()
+                tmp_path = Path(tmp_line.decode().strip())
+                time.sleep(0.3)
+                pgid = os.getpgid(proc.pid)
+                proc.send_signal(sig)
+                proc.wait(timeout=20)
+                self.assertEqual(
+                    proc.returncode,
+                    HANDLER_EXIT_CODE,
+                    "tool's own %s handler did not run (stderr=%r)"
+                    % (sig.name, proc.stderr.read()),
+                )
+                self.assertTrue(
+                    wait_until_removed(tmp_path.parent),
+                    "temp dir was not removed within 2.5s of %s" % sig.name,
+                )
+                self.assertTrue(
+                    pgid_has_no_processes(pgid),
+                    "background cleanup watcher was still running after cleanup",
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_sigterm_sent_only_to_runner_reaches_tool_and_cleans_up(self):
+        with ThreadPoolExecutor(max_workers=len(self.shells)) as pool:
+            futures = {
+                shell: pool.submit(
+                    self._assert_runner_only_signal_reaches_tool, shell, signal.SIGTERM
+                )
+                for shell in self.shells
+            }
+            for shell, future in futures.items():
+                with self.subTest(shell=shell):
+                    future.result()
+
+    def test_sighup_sent_only_to_runner_reaches_tool_and_cleans_up(self):
+        with ThreadPoolExecutor(max_workers=len(self.shells)) as pool:
+            futures = {
+                shell: pool.submit(
+                    self._assert_runner_only_signal_reaches_tool, shell, signal.SIGHUP
+                )
+                for shell in self.shells
+            }
+            for shell, future in futures.items():
+                with self.subTest(shell=shell):
+                    future.result()
 
 
 class RunShPtyInteractiveTests(unittest.TestCase):
@@ -441,7 +521,7 @@ class RunShPtyInteractiveTests(unittest.TestCase):
                     except OSError:
                         break
                 self.assertIn(b"HELLO Robot", buf)
-                proc.wait(timeout=10)
+                proc.wait(timeout=20)
                 self.assertEqual(proc.returncode, 0)
             finally:
                 try:
