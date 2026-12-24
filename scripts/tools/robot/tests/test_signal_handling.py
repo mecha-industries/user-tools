@@ -45,7 +45,7 @@ class TestStartChannelsSurvivesAnyException(unittest.TestCase):
             servo_test.start_channels([chan1, chan2])
 
         chan1.stop.assert_called_once()
-        chan2.stop.assert_not_called()
+        chan2.stop.assert_called_once()
 
     def test_terminated_on_third_channel_stops_first_two(self):
         chan1 = _mock_channel_that_starts()
@@ -59,7 +59,7 @@ class TestStartChannelsSurvivesAnyException(unittest.TestCase):
 
         chan1.stop.assert_called_once()
         chan2.stop.assert_called_once()
-        chan3.stop.assert_not_called()
+        chan3.stop.assert_called_once()
 
     def test_one_channel_stop_failure_does_not_block_the_others(self):
         chan1 = _mock_channel_that_starts()
