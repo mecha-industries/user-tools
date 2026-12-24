@@ -1,3 +1,4 @@
 .mcp*
 .idea/
 .env
+__pycache__/

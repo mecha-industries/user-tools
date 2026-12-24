@@ -60,6 +60,34 @@ class TestSigintBehavior(unittest.TestCase):
             self.assertEqual(calls_after, calls_before)
 
 
+class TestSighupBehavior(unittest.TestCase):
+    def test_sighup_exits_129_and_releases_pins(self):
+        with tempfile.TemporaryDirectory() as bin_dir, tempfile.NamedTemporaryFile() as log_file:
+            env = dict(os.environ)
+            env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+            env["GPIO_FAKE_LOG"] = log_file.name
+            env.pop("GPIO_FAKE_DIE", None)
+            install_fakes(bin_dir, 2)
+            proc = subprocess.Popen(
+                ["bash", GPIO_TEST_SH, "--board", "viam", "--yes"],
+                cwd=ROBOT_DIR,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(1.5)
+            proc.send_signal(signal.SIGHUP)
+            try:
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+            out, _ = proc.communicate(timeout=5)
+            self.assertEqual(rc, 129)
+            self.assertIn("Pins released.", out)
+
+
 class TestGposetImmediateDeath(unittest.TestCase):
     def test_gpioset_dying_at_once_gives_nonzero_exit(self):
         with tempfile.TemporaryDirectory() as bin_dir, tempfile.NamedTemporaryFile() as log_file:
