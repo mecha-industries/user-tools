@@ -9,7 +9,7 @@
 #   ./scripts/tools/robot/i2c-test.sh [--bus N]
 #
 #   --bus N     I2C bus number to scan (default: 1, i.e. /dev/i2c-1 —
-#               matches this repo's other I2C scripts, e.g. imu-test.py)
+#               matches this repo's other I2C scripts, e.g. imu_test.py)
 #   -h, --help  Show this help and exit
 #
 # Requires i2c-tools (installed by first-boot.sh) for i2cdetect. Errors out
@@ -18,7 +18,7 @@
 # Runs `i2cdetect -y <bus>`, prints its raw table output as-is, then parses
 # the detected addresses and prints a short human-readable summary with
 # hints for a few addresses mecha10 robots actually use:
-#   - 0x68/0x69 -> likely an MPU6050 IMU (see imu-test.py)
+#   - 0x68/0x69 -> likely an MPU6050 IMU (see imu_test.py)
 #   - 0x76/0x77 -> likely a BMP280/BME280 pressure/temperature sensor
 #   - 0x3C/0x3D -> likely an SSD1306 OLED display
 #   - anything else detected is listed plainly with no guessed hint
@@ -82,7 +82,7 @@ fi
 for addr in $ADDRESSES; do
     case "$addr" in
         68|69)
-            echo "0x${addr} - likely an MPU6050 IMU (see imu-test.py)"
+            echo "0x${addr} - likely an MPU6050 IMU (see imu_test.py)"
             ;;
         76|77)
             echo "0x${addr} - likely a BMP280/BME280 pressure/temperature sensor"

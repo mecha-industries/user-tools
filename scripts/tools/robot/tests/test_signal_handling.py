@@ -27,22 +27,31 @@ servo_test = load_module("servo_test.py", "robot_servo_test_sig")
 servo_calibrate = load_module("servo_calibrate.py", "robot_servo_calibrate_sig")
 
 
+def _mock_channel_that_starts():
+    chan = mock.Mock()
+    chan.started = False
+    chan.start.side_effect = lambda: setattr(chan, "started", True)
+    return chan
+
+
 class TestStartChannelsSurvivesAnyException(unittest.TestCase):
     def test_keyboard_interrupt_on_second_channel_stops_first(self):
-        chan1 = mock.Mock()
+        chan1 = _mock_channel_that_starts()
         chan2 = mock.Mock()
+        chan2.started = False
         chan2.start.side_effect = KeyboardInterrupt
 
         with self.assertRaises(KeyboardInterrupt):
             servo_test.start_channels([chan1, chan2])
 
         chan1.stop.assert_called_once()
-        chan2.stop.assert_not_called()
+        chan2.stop.assert_called_once()
 
     def test_terminated_on_third_channel_stops_first_two(self):
-        chan1 = mock.Mock()
-        chan2 = mock.Mock()
+        chan1 = _mock_channel_that_starts()
+        chan2 = _mock_channel_that_starts()
         chan3 = mock.Mock()
+        chan3.started = False
         chan3.start.side_effect = servo_test.Terminated(143)
 
         with self.assertRaises(servo_test.Terminated):
@@ -50,13 +59,14 @@ class TestStartChannelsSurvivesAnyException(unittest.TestCase):
 
         chan1.stop.assert_called_once()
         chan2.stop.assert_called_once()
-        chan3.stop.assert_not_called()
+        chan3.stop.assert_called_once()
 
     def test_one_channel_stop_failure_does_not_block_the_others(self):
-        chan1 = mock.Mock()
+        chan1 = _mock_channel_that_starts()
         chan1.stop.side_effect = RuntimeError("boom")
-        chan2 = mock.Mock()
+        chan2 = _mock_channel_that_starts()
         chan3 = mock.Mock()
+        chan3.started = False
         chan3.start.side_effect = servo_test.PwmError("busy")
 
         with self.assertRaises(servo_test.PwmError):

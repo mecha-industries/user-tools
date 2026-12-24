@@ -158,15 +158,13 @@ def stop_all(channels):
 
 
 def start_channels(channels):
-    started = []
     try:
         for ch in channels:
             ch.start()
-            started.append(ch)
     except BaseException:
-        stop_all(started)
+        stop_all(channels)
         raise
-    return started
+    return channels
 
 
 def parse_channel(spec: str):
@@ -207,18 +205,9 @@ def main():
     segment = args.duration / (len(targets) - 1)
     ticks = max(1, int(segment / args.tick))
 
-    try:
-        channels = start_channels(channels)
-    except PwmError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except Terminated as e:
-        sys.exit(e.exit_code)
-    except KeyboardInterrupt:
-        sys.exit(130)
-
     exit_code = 0
     try:
+        channels = start_channels(channels)
         print(f"channels {args.channels} -> {MID_US}us")
         move(MID_US)
         time.sleep(args.settle)
@@ -228,6 +217,9 @@ def main():
                 move(round(start + (end - start) * i / ticks))
                 time.sleep(segment / ticks)
         time.sleep(args.settle)
+    except PwmError as e:
+        print(f"error: {e}", file=sys.stderr)
+        exit_code = 1
     except KeyboardInterrupt:
         print()
         exit_code = 130

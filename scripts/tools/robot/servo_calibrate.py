@@ -189,19 +189,11 @@ def main():
     print(f"Commands: + / - step by {step}us, s N set to N us, min/max/centre mark the current position, q done, Ctrl+C aborts without printing config.")
 
     ch = PwmChannel(args.chip, args.channel)
-    try:
-        ch.start()
-    except PwmError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except Terminated as e:
-        sys.exit(e.exit_code)
-    except KeyboardInterrupt:
-        sys.exit(130)
 
     aborted = False
     exit_code = 0
     try:
+        ch.start()
         ch.set_pulse_us(pulse_us)
         while True:
             print(f"pulse={pulse_us}us  min_marked={min_marked}  max_marked={max_marked}  centre_marked={centre_marked}")
@@ -244,6 +236,10 @@ def main():
                 print("unknown command - use +, -, s N, min, max, centre, or q")
                 continue
             ch.set_pulse_us(pulse_us)
+    except PwmError as e:
+        print(f"error: {e}", file=sys.stderr)
+        aborted = True
+        exit_code = 1
     except KeyboardInterrupt:
         aborted = True
         exit_code = 130

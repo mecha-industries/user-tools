@@ -19,7 +19,7 @@ def load_module(filename, modname):
 
 
 find_port = load_module("find_port.py", "robot_find_port")
-imu_test = load_module("imu-test.py", "robot_imu_test")
+imu_test = load_module("imu_test.py", "robot_imu_test")
 servo_test = load_module("servo_test.py", "robot_servo_test")
 servo_calibrate = load_module("servo_calibrate.py", "robot_servo_calibrate")
 find_cameras = load_module("find_cameras.py", "robot_find_cameras")
@@ -81,19 +81,25 @@ class TestI2CDecoding(unittest.TestCase):
 class TestPwmCleanupOnFailedStart(unittest.TestCase):
     def test_second_channel_failure_stops_first(self):
         chan1 = mock.Mock()
-        chan1.start.return_value = None
+        chan1.started = False
+        chan1.start.side_effect = lambda: setattr(chan1, "started", True)
         chan2 = mock.Mock()
+        chan2.started = False
         chan2.start.side_effect = servo_test.PwmError("busy")
 
         with self.assertRaises(servo_test.PwmError):
             servo_test.start_channels([chan1, chan2])
 
         chan1.stop.assert_called_once()
-        chan2.stop.assert_not_called()
+        chan2.stop.assert_called_once()
 
     def test_all_channels_start_when_none_fail(self):
         chan1 = mock.Mock()
+        chan1.started = False
+        chan1.start.side_effect = lambda: setattr(chan1, "started", True)
         chan2 = mock.Mock()
+        chan2.started = False
+        chan2.start.side_effect = lambda: setattr(chan2, "started", True)
         started = servo_test.start_channels([chan1, chan2])
         self.assertEqual(started, [chan1, chan2])
         chan1.stop.assert_not_called()
@@ -103,6 +109,130 @@ class TestPwmCleanupOnFailedStart(unittest.TestCase):
         channel = servo_calibrate.PwmChannel(chip=0, channel=0)
         self.assertFalse(channel.started)
         channel.stop()
+
+
+class FakeChannel:
+    def __init__(self, raise_after_started=None):
+        self.started = False
+        self._raise_after_started = raise_after_started
+        self.stop_calls = 0
+
+    def start(self):
+        self.started = True
+        if self._raise_after_started is not None:
+            raise self._raise_after_started
+
+    def stop(self):
+        self.stop_calls += 1
+        self.started = False
+
+
+class TestStartChannelsSignalBetweenStartAndRecording(unittest.TestCase):
+    def test_channel_interrupted_right_after_start_succeeds_is_still_stopped(self):
+        chan1 = FakeChannel()
+        chan2 = FakeChannel(raise_after_started=servo_test.Terminated(130))
+        chan3 = FakeChannel()
+
+        with self.assertRaises(servo_test.Terminated):
+            servo_test.start_channels([chan1, chan2, chan3])
+
+        self.assertFalse(chan1.started)
+        self.assertEqual(chan1.stop_calls, 1)
+        self.assertFalse(chan2.started)
+        self.assertEqual(chan2.stop_calls, 1)
+        self.assertFalse(chan3.started)
+        self.assertEqual(chan3.stop_calls, 1)
+
+
+class FakeServoChannel:
+    def __init__(self, chip, channel):
+        self.chip = chip
+        self.channel = channel
+        self.started = False
+        self.on = False
+
+    def start(self):
+        self.on = True
+        self.started = True
+
+    def stop(self):
+        self.on = False
+        self.started = False
+
+    def set_pulse_us(self, pulse_us):
+        pass
+
+
+class TestMainNeverLeavesAChannelPoweredOnInterrupt(unittest.TestCase):
+    ARGV = ["servo_test.py", "--channels", "0:0", "0:1", "--duration", "0.001", "--tick", "1", "--settle", "0"]
+
+    def _run_once(self, main_code, start_code, stop_all_code, final_cleanup_lineno, n):
+        created = []
+
+        def fake_channel_ctor(chip, channel):
+            ch = FakeServoChannel(chip, channel)
+            created.append(ch)
+            return ch
+
+        seen = [0]
+        fired = [False]
+        cutoff = [None]
+        detected_lineno = [None]
+
+        def tracer(frame, event, arg):
+            if event == "call" and frame.f_code is stop_all_code and detected_lineno[0] is None:
+                detected_lineno[0] = frame.f_back.f_lineno
+            if frame.f_code is main_code or frame.f_code is start_code:
+                frame.f_trace_opcodes = True
+                if event == "opcode" and not fired[0]:
+                    if (
+                        frame.f_code is main_code
+                        and final_cleanup_lineno is not None
+                        and frame.f_lineno == final_cleanup_lineno
+                        and cutoff[0] is None
+                    ):
+                        cutoff[0] = seen[0]
+                    seen[0] += 1
+                    if n is not None and seen[0] == n + 1:
+                        fired[0] = True
+                        raise KeyboardInterrupt
+                return tracer
+            return None
+
+        with mock.patch.object(servo_test, "PwmChannel", side_effect=fake_channel_ctor), mock.patch.object(
+            servo_test.time, "sleep"
+        ), mock.patch.object(sys, "argv", self.ARGV):
+            sys.settrace(tracer)
+            try:
+                servo_test.main()
+            except SystemExit:
+                pass
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.settrace(None)
+
+        return fired[0], created, cutoff[0], detected_lineno[0]
+
+    def test_interrupt_at_every_instruction_from_first_start_until_final_cleanup_begins(self):
+        main_code = servo_test.main.__code__
+        start_code = servo_test.start_channels.__code__
+        stop_all_code = servo_test.stop_all.__code__
+
+        _, _, _, final_cleanup_lineno = self._run_once(main_code, start_code, stop_all_code, None, None)
+        self.assertIsNotNone(final_cleanup_lineno, "main() never called stop_all on the happy path")
+
+        _, _, cutoff, _ = self._run_once(main_code, start_code, stop_all_code, final_cleanup_lineno, None)
+        self.assertIsNotNone(cutoff, "the happy path never reached the final stop_all line")
+
+        bad = 0
+        for n in range(cutoff):
+            fired, created, _, _ = self._run_once(main_code, start_code, stop_all_code, final_cleanup_lineno, n)
+            self.assertTrue(fired, f"interrupt point {n} was never reached")
+            if any(ch.on for ch in created):
+                bad += 1
+
+        self.assertEqual(bad, 0, f"{bad}/{cutoff} interrupt points left a channel powered on")
 
 
 def _make_fake_channel(module, chip_dir, chip=0, channel=0, pre_exported=False):

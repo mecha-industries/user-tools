@@ -11,6 +11,12 @@
 # Works with libgpiod v1 (Bookworm's default, 1.6.x) and v2 - the CLI syntax differs
 # between major versions and is auto-detected from `gpiodetect --version`.
 #
+# Picks the GPIO chip by label (pinctrl-bcm2711 on a Pi 4, pinctrl-rp1 on a Pi 5,
+# including newer kernels that expose it as gpiochip0) rather than a hardcoded chip
+# number, resets each pin to the test's own idle level (not always 0 - e.g. HIGH for
+# an active-low board like Viam), and only ever stops the gpioset process it started
+# itself.
+#
 # Supported boards (--board):
 #   viam   - Viam Rover 2 style driver, active-low, pins 5/6/13/19
 #   l298n  - L298N driver, active-high, pins 12/17/18/22/23/27
@@ -31,6 +37,11 @@ Usage: gpio-test.sh (--board viam|l298n | --pins N,N,... | --all) [--yes]
 Drives the selected GPIO pin(s) HIGH then LOW, one at a time, so you can confirm
 wiring against a motor driver board. Lifts the wheels off the ground first - this
 will spin motors.
+
+Works with libgpiod v1 and v2, auto-detecting the CLI syntax. Picks the GPIO chip
+by label (pinctrl-bcm2711 on a Pi 4, pinctrl-rp1 on a Pi 5) rather than a hardcoded
+chip number, resets to the test's own idle level (not always 0), and only ever
+stops the gpioset process it started itself.
 
   --board viam|l298n   Test only the pins that board uses
   --pins N,N            Test an explicit comma-separated list of pin offsets
