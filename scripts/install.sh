@@ -1,4 +1,5 @@
 #!/bin/sh
+# Usage: curl -fsSL https://mecha.industries/api/install.sh | sh
 
 set -e
 
@@ -6,9 +7,107 @@ BINARY_NAME="mecha10"
 INSTALL_DIR="${MECHA10_INSTALL_DIR:-$HOME/.local/bin}"
 API_BASE="${MECHA10_API_URL:-https://mecha.industries/api}"
 
-script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-# shellcheck source=scripts/lib/install-common.sh
-. "$script_dir/lib/install-common.sh"
+if [ -t 1 ]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    NC='\033[0m'
+else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    NC=''
+fi
+
+info() {
+    printf "${BLUE}==>${NC} %s\n" "$1"
+}
+
+success() {
+    printf "${GREEN}==>${NC} %s\n" "$1"
+}
+
+warn() {
+    printf "${YELLOW}Warning:${NC} %s\n" "$1"
+}
+
+error() {
+    printf "${RED}Error:${NC} %s\n" "$1" >&2
+    exit 1
+}
+
+detect_os() {
+    case "$(uname -s)" in
+        Darwin)
+            echo "darwin"
+            ;;
+        Linux)
+            echo "linux"
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            echo "windows"
+            ;;
+        *)
+            error "Unsupported operating system: $(uname -s)"
+            ;;
+    esac
+}
+
+detect_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)
+            echo "x86_64"
+            ;;
+        arm64|aarch64)
+            echo "aarch64"
+            ;;
+        *)
+            error "Unsupported architecture: $(uname -m)"
+            ;;
+    esac
+}
+
+download() {
+    url="$1"
+    output="$2"
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$output"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q "$url" -O "$output"
+    else
+        error "Neither curl nor wget found. Please install one of them."
+    fi
+}
+
+verify_version() {
+    binary_path="$1"
+    expected_version="$2"
+    version_flag="${3:---version}"
+
+    if ! version_output=$("$binary_path" "$version_flag" 2>&1); then
+        return 2
+    fi
+
+    actual_version=$(printf '%s' "$version_output" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' | head -n1)
+
+    if [ -z "$actual_version" ]; then
+        error "Installed binary '$binary_path' ran '$version_flag' but reported no recognizable version string (output: '$version_output'). The download may be corrupt or incomplete."
+    fi
+
+    if [ -n "$expected_version" ]; then
+        requested_version="${expected_version#v}"
+        reported_version="${actual_version#v}"
+        if [ "$requested_version" != "$reported_version" ]; then
+            error "Version mismatch after install: requested '$expected_version' but installed binary '$binary_path' reports '$actual_version'. The download may be stale or corrupt — please retry."
+        fi
+    fi
+
+    success "Verified installed binary reports version: $actual_version"
+    return 0
+}
 
 main() {
     info "Detecting system..."
@@ -69,7 +168,7 @@ main() {
     esac
 
     echo ""
-    success "Run 'mecha10 --help' to get started!"
+    success "Run 'mecha10 init' to get started!"
 }
 
 main "$@"
