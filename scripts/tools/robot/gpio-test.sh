@@ -187,16 +187,27 @@ stop_setter() {
     SETTER_PID=""
 }
 
+STOPPING=0
+
 cleanup() {
+    STOPPING=1
     stop_setter
     rm -f "$SETTER_ERR"
     echo ""
     echo "Pins released."
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+
+stop_signal() {
+    if [ "$STOPPING" -eq 1 ]; then
+        return
+    fi
+    STOPPING=1
+    exit "$1"
+}
+trap 'stop_signal 130' INT
+trap 'stop_signal 143' TERM
+trap 'stop_signal 129' HUP
 
 set_pins() {
     stop_setter

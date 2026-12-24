@@ -8,7 +8,6 @@ unexported before this runs.
 """
 
 import argparse
-import os
 import signal
 import sys
 import time
@@ -17,7 +16,7 @@ from pathlib import Path
 MID_US = 1500
 PERIOD_NS = 20_000_000
 
-PWM_SYSFS_ROOT = Path(os.environ.get("SERVO_TEST_PWM_SYSFS_ROOT", "/sys/class/pwm"))
+PWM_SYSFS_ROOT = Path("/sys/class/pwm")
 
 
 class PwmError(Exception):
@@ -30,13 +29,25 @@ class Terminated(Exception):
         self.exit_code = exit_code
 
 
+_stopping = False
+
+
+def enter_stopping():
+    global _stopping
+    _stopping = True
+
+
 def install_signal_handlers():
     def _handler(exit_code):
         def handler(signum, frame):
+            if _stopping:
+                return
+            enter_stopping()
             raise Terminated(exit_code)
 
         return handler
 
+    signal.signal(signal.SIGINT, _handler(130))
     signal.signal(signal.SIGTERM, _handler(143))
     if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
         signal.signal(signal.SIGHUP, _handler(129))
@@ -83,8 +94,8 @@ class PwmChannel:
                     raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} did not appear after export")
             self._retry_write(self.channel_path / "period", str(PERIOD_NS))
             self._retry_write(self.channel_path / "duty_cycle", "0")
-            self._retry_write(self.channel_path / "enable", "1")
             self._we_enabled = True
+            self._retry_write(self.channel_path / "enable", "1")
             self.started = True
         except PermissionError:
             self._undo_partial_start()
@@ -102,6 +113,7 @@ class PwmChannel:
             raise
 
     def _undo_partial_start(self):
+        enter_stopping()
         if self._we_enabled:
             try:
                 (self.channel_path / "enable").write_text("0")
@@ -119,6 +131,7 @@ class PwmChannel:
         (self.channel_path / "duty_cycle").write_text(str(pulse_us * 1000))
 
     def stop(self):
+        enter_stopping()
         if not self.started:
             return
         try:
@@ -136,6 +149,7 @@ class PwmChannel:
 
 
 def stop_all(channels):
+    enter_stopping()
     for ch in channels:
         try:
             ch.stop()

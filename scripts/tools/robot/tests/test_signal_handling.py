@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 ROBOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WRAPPER = os.path.join(ROBOT_DIR, "tests", "_run_with_fake_pwm_root.py")
 
 
 def load_module(filename, modname):
@@ -83,11 +84,12 @@ def _enable_values(chip_dir, channels):
     return [(chip_dir / f"pwm{c}" / "enable").read_text().strip() for c in channels]
 
 
-def _run_signal_during(script, args, env_root, channels, signum, delay):
+def _spawn(script, args, env_root, slow_enable_writes=False):
     env = dict(os.environ)
-    env["SERVO_TEST_PWM_SYSFS_ROOT"] = str(env_root)
-    proc = subprocess.Popen(
-        [sys.executable, script] + args,
+    if slow_enable_writes:
+        env["_SLOW_ENABLE_WRITES"] = "1"
+    return subprocess.Popen(
+        [sys.executable, WRAPPER, script, str(env_root)] + args,
         cwd=ROBOT_DIR,
         env=env,
         stdin=subprocess.PIPE,
@@ -95,8 +97,9 @@ def _run_signal_during(script, args, env_root, channels, signum, delay):
         stderr=subprocess.PIPE,
         text=True,
     )
-    time.sleep(delay)
-    proc.send_signal(signum)
+
+
+def _finish(proc):
     try:
         rc = proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
@@ -107,6 +110,23 @@ def _run_signal_during(script, args, env_root, channels, signum, delay):
         proc.stdout.close()
         proc.stderr.close()
     return rc
+
+
+def _run_signal_during(script, args, env_root, signum, delay):
+    proc = _spawn(script, args, env_root)
+    time.sleep(delay)
+    proc.send_signal(signum)
+    return _finish(proc)
+
+
+def _run_signal_pair_during(script, args, env_root, sig_a, sig_b, delay, gap):
+    proc = _spawn(script, args, env_root, slow_enable_writes=True)
+    time.sleep(delay)
+    proc.send_signal(sig_a)
+    if gap > 0:
+        time.sleep(gap)
+    proc.send_signal(sig_b)
+    return _finish(proc)
 
 
 class TestServoTestRealSignals(unittest.TestCase):
@@ -120,12 +140,10 @@ class TestServoTestRealSignals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_fake_chip(root, chip=0, channels=(0, 1))
-            script = os.path.join(ROBOT_DIR, "servo_test.py")
             rc = _run_signal_during(
-                script,
+                "servo_test.py",
                 ["--channels", "0:0", "0:1", "--duration", "5", "--settle", "0.1"],
                 root,
-                (0, 1),
                 signum,
                 delay,
             )
@@ -152,12 +170,10 @@ class TestServoCalibrateRealSignals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_fake_chip(root, chip=0, channels=(0,))
-            script = os.path.join(ROBOT_DIR, "servo_calibrate.py")
             rc = _run_signal_during(
-                script,
+                "servo_calibrate.py",
                 ["--chip", "0", "--channel", "0"],
                 root,
-                (0,),
                 signum,
                 0.4,
             )
@@ -171,6 +187,82 @@ class TestServoCalibrateRealSignals(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(rc, expected_rc)
                 self.assertEqual(enabled, ["0"])
+
+
+RUNS_PER_CASE = 20
+GAPS = [0, 0.0002, 0.001]
+PAIRS = [
+    (signal.SIGHUP, signal.SIGTERM),
+    (signal.SIGINT, signal.SIGTERM),
+]
+
+
+class TestDoubleSignalBurst(unittest.TestCase):
+    def _servo_test_case(self, pair, gap, phase):
+        delay = 0.05 if phase == "start" else 0.3
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_fake_chip(root, chip=0, channels=(0, 1))
+            rc = _run_signal_pair_during(
+                "servo_test.py",
+                ["--channels", "0:0", "0:1", "--duration", "2", "--settle", "0.1"],
+                root,
+                pair[0],
+                pair[1],
+                delay,
+                gap,
+            )
+            enabled = _enable_values(root / "pwmchip0", (0, 1))
+            return rc, enabled
+
+    def _servo_calibrate_case(self, pair, gap, phase):
+        delay = 0.05 if phase == "start" else 0.4
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_fake_chip(root, chip=0, channels=(0,))
+            rc = _run_signal_pair_during(
+                "servo_calibrate.py",
+                ["--chip", "0", "--channel", "0"],
+                root,
+                pair[0],
+                pair[1],
+                delay,
+                gap,
+            )
+            enabled = _enable_values(root / "pwmchip0", (0,))
+            return rc, enabled
+
+    def _burst(self, runner):
+        cases = []
+        for pair in PAIRS:
+            for gap in GAPS:
+                for phase in ("start", "movement"):
+                    for i in range(RUNS_PER_CASE):
+                        cases.append((pair, gap, phase))
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            results = list(pool.map(lambda c: (c, runner(*c)), cases))
+        failures = [
+            (case, rc, enabled)
+            for case, (rc, enabled) in results
+            if any(v != "0" for v in enabled)
+        ]
+        return failures, len(cases)
+
+    def test_servo_test_double_signal_leaves_pwm_disabled(self):
+        failures, total = self._burst(self._servo_test_case)
+        self.assertEqual(
+            failures,
+            [],
+            f"{len(failures)}/{total} runs left PWM enabled: {failures[:5]}",
+        )
+
+    def test_servo_calibrate_double_signal_leaves_pwm_disabled(self):
+        failures, total = self._burst(self._servo_calibrate_case)
+        self.assertEqual(
+            failures,
+            [],
+            f"{len(failures)}/{total} runs left PWM enabled: {failures[:5]}",
+        )
 
 
 if __name__ == "__main__":
