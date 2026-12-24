@@ -1,6 +1,7 @@
 #!/bin/sh
 #
 # Usage:
+#   curl -fsSL https://mecha.industries/api/install-launcher.sh | sh
 #   install-launcher.sh [--mode local]
 #   install-launcher.sh --mode ssh --host <host> [--user <user>] --ssh-password <password> \
 #       [--env-file <path>]
@@ -26,15 +27,103 @@ API_BASE="${MECHA10_API_URL:-https://mecha.industries/api}"
 DATA_DIR="$HOME/.mecha10/launcher"
 ROBOTS_DIR="$HOME/mecha10/robots"
 
-script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-# shellcheck source=scripts/lib/install-common.sh
-. "$script_dir/lib/install-common.sh"
-
 if [ -t 1 ]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
     BOLD='\033[1m'
+    NC='\033[0m'
 else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
     BOLD=''
+    NC=''
 fi
+
+info() {
+    printf "${BLUE}==>${NC} %s\n" "$1"
+}
+
+success() {
+    printf "${GREEN}==>${NC} %s\n" "$1"
+}
+
+warn() {
+    printf "${YELLOW}Warning:${NC} %s\n" "$1"
+}
+
+error() {
+    printf "${RED}Error:${NC} %s\n" "$1" >&2
+    exit 1
+}
+
+detect_os() {
+    case "$(uname -s)" in
+        Linux)
+            echo "linux"
+            ;;
+        *)
+            error "Unsupported operating system: $(uname -s). This installer only supports Linux."
+            ;;
+    esac
+}
+
+detect_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)
+            echo "x86_64"
+            ;;
+        arm64|aarch64)
+            echo "aarch64"
+            ;;
+        *)
+            error "Unsupported architecture: $(uname -m)"
+            ;;
+    esac
+}
+
+download() {
+    url="$1"
+    output="$2"
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$output"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q "$url" -O "$output"
+    else
+        error "Neither curl nor wget found. Please install one of them."
+    fi
+}
+
+verify_version() {
+    binary_path="$1"
+    expected_version="$2"
+    version_flag="${3:---version}"
+
+    if ! version_output=$("$binary_path" "$version_flag" 2>&1); then
+        return 2
+    fi
+
+    actual_version=$(printf '%s' "$version_output" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' | head -n1)
+
+    if [ -z "$actual_version" ]; then
+        error "Installed binary '$binary_path' ran '$version_flag' but reported no recognizable version string (output: '$version_output'). The download may be corrupt or incomplete."
+    fi
+
+    if [ -n "$expected_version" ]; then
+        requested_version="${expected_version#v}"
+        reported_version="${actual_version#v}"
+        if [ "$requested_version" != "$reported_version" ]; then
+            error "Version mismatch after install: requested '$expected_version' but installed binary '$binary_path' reports '$actual_version'. The download may be stale or corrupt — please retry."
+        fi
+    fi
+
+    success "Verified installed binary reports version: $actual_version"
+    return 0
+}
 
 usage() {
     cat <<EOF
@@ -129,13 +218,6 @@ install_via_ssh() {
     success "mecha10-launcher installed on $TARGET"
 }
 
-if [ "$MODE" = "ssh" ]; then
-    install_via_ssh
-    exit 0
-fi
-
-[ "$MODE" = "local" ] || { usage; error "Unknown --mode '$MODE' (expected local or ssh)"; }
-
 setup_systemd_service() {
     SERVICE_DIR="$HOME/.config/systemd/user"
     SERVICE_FILE="$SERVICE_DIR/mecha10-launcher.service"
@@ -174,6 +256,13 @@ EOF
 }
 
 main() {
+    if [ "$MODE" = "ssh" ]; then
+        install_via_ssh
+        return 0
+    fi
+
+    [ "$MODE" = "local" ] || { usage; error "Unknown --mode '$MODE' (expected local or ssh)"; }
+
     echo ""
     echo "${BOLD}=========================================="
     echo "  Mecha10 Launcher Installer"
@@ -182,9 +271,6 @@ main() {
 
     info "Detecting system..."
     OS=$(detect_os)
-    if [ "$OS" != "linux" ]; then
-        error "Unsupported operating system: $(uname -s). This installer only supports Linux."
-    fi
     ARCH=$(detect_arch)
 
     info "OS: $OS, Architecture: $ARCH"
@@ -221,11 +307,6 @@ main() {
 
     info "Verifying installed version..."
     if ! verify_version "$INSTALL_DIR/${BINARY_NAME}" "$MECHA10_VERSION" "--version"; then
-        # mecha10-launcher does not currently implement --version (no
-        # #[command(version)] on its CLI), so we can't do a strict
-        # version-match check here. Fall back to confirming the binary is
-        # at least a valid, runnable executable rather than silently
-        # trusting that mv+chmod succeeded.
         warn "mecha10-launcher does not support --version; skipping strict version verification."
         if ! "$INSTALL_DIR/${BINARY_NAME}" --help >/dev/null 2>&1; then
             error "Installed mecha10-launcher binary failed to run (--help failed). The download or install may be corrupt — please retry."
