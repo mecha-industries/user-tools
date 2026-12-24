@@ -81,6 +81,14 @@ jobs:
           set -e
           python3 -m unittest discover -s scripts/tools/robot/tests -p 'test_*.py' -v
 
+      - name: Check installers (self-contained, install end-to-end)
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/check-installers.sh
+
+      - name: Test publish-installers.sh against a fake API
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/test-publish-installers.sh
+
       - name: Fail on actionlint findings
         if: ${{ !cancelled() && steps.scan.outputs.outcome == 'failure' }}
         run: exit 1
