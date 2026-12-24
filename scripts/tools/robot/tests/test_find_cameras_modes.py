@@ -144,24 +144,95 @@ class TestConfigSuggestion(unittest.TestCase):
         self.assertIsNotNone(note)
         self.assertIn("reboot", note)
 
-    def test_suggested_config_picks_widest_node_accepted_format(self):
+    def test_suggested_config_prefers_moderate_size_over_huge_when_both_hit_30fps(self):
         cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
         config, _note = fc.suggest_v4l2_config(cam, self.formats)
         self.assertEqual(config["source"]["pixel_format"], "MJPG")
-        self.assertEqual(config["source"]["width"], 1920)
-        self.assertEqual(config["source"]["height"], 1080)
+        self.assertEqual(config["source"]["width"], 640)
+        self.assertEqual(config["source"]["height"], 480)
         self.assertEqual(config["source"]["fps"], 30)
 
-    def test_suggested_config_omits_pixel_format_node_does_not_accept(self):
-        formats = [{"fourcc": "H265", "description": "x", "sizes": [{"type": "discrete", "width": 640, "height": 480, "frame_rates": []}]}]
+    def test_suggested_config_prefers_fast_mjpg_over_slow_yuyv_at_the_same_huge_size(self):
+        formats = [
+            {
+                "fourcc": "YUYV",
+                "description": "YUYV 4:2:2",
+                "sizes": [{"type": "discrete", "width": 1920, "height": 1080, "frame_rates": [{"type": "discrete", "fps": 5.0}]}],
+            },
+            {
+                "fourcc": "MJPG",
+                "description": "Motion-JPEG",
+                "sizes": [{"type": "discrete", "width": 1920, "height": 1080, "frame_rates": [{"type": "discrete", "fps": 30.0}]}],
+            },
+        ]
         cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
         config, _note = fc.suggest_v4l2_config(cam, formats)
-        self.assertNotIn("pixel_format", config["source"])
+        self.assertEqual(config["source"]["pixel_format"], "MJPG")
+        self.assertEqual(config["source"]["fps"], 30)
+
+    def test_suggested_config_falls_back_to_fastest_when_nothing_reaches_30fps(self):
+        formats = [
+            {
+                "fourcc": "YUYV",
+                "description": "YUYV 4:2:2",
+                "sizes": [{"type": "discrete", "width": 1920, "height": 1080, "frame_rates": [{"type": "discrete", "fps": 5.0}]}],
+            }
+        ]
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        config, note = fc.suggest_v4l2_config(cam, formats)
+        self.assertEqual(config["source"]["fps"], 5)
+        self.assertIn("fastest available", note)
+
+    def test_suggested_config_never_invents_an_integer_fps_the_camera_did_not_report(self):
+        formats = [
+            {
+                "fourcc": "MJPG",
+                "description": "Motion-JPEG",
+                "sizes": [{"type": "discrete", "width": 640, "height": 480, "frame_rates": [{"type": "discrete", "fps": 7.5}]}],
+            }
+        ]
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        config, note = fc.suggest_v4l2_config(cam, formats)
+        self.assertNotEqual(config["source"].get("fps"), 8)
+        self.assertNotIn("fps", config["source"])
+        self.assertIn("fps omitted", note)
+
+    def test_suggested_config_rounds_a_near_integer_reported_rate(self):
+        formats = [
+            {
+                "fourcc": "MJPG",
+                "description": "Motion-JPEG",
+                "sizes": [{"type": "discrete", "width": 640, "height": 480, "frame_rates": [{"type": "discrete", "fps": 29.97}]}],
+            }
+        ]
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        config, _note = fc.suggest_v4l2_config(cam, formats)
+        self.assertEqual(config["source"]["fps"], 30)
+
+    def test_suggested_config_omits_fps_when_rate_is_unknown(self):
+        formats = [
+            {
+                "fourcc": "MJPG",
+                "description": "Motion-JPEG",
+                "sizes": [{"type": "discrete", "width": 640, "height": 480, "frame_rates": []}],
+            }
+        ]
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        config, note = fc.suggest_v4l2_config(cam, formats)
+        self.assertNotIn("fps", config["source"])
+        self.assertIn("fps omitted", note)
+
+    def test_suggested_config_is_none_when_node_accepts_no_reported_format(self):
+        formats = [{"fourcc": "H265", "description": "x", "sizes": [{"type": "discrete", "width": 640, "height": 480, "frame_rates": []}]}]
+        cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
+        config, note = fc.suggest_v4l2_config(cam, formats)
+        self.assertIsNone(config)
+        self.assertIn("no config suggested", note)
 
 
 FAKE_FFMPEG_NORMAL = """#!/usr/bin/env python3
 import sys, time
-sys.stderr.write("frame=   90 fps= 30 q=-1.0\\n")
+sys.stderr.write("frame=   30 fps= 30 q=-1.0\\n")
 time.sleep(0.1)
 """
 
@@ -205,6 +276,80 @@ def _run_scenario(name, script_body, seconds=1):
         cam = {"id": "video0", "device": "/dev/video0", "stable_path": None}
         fps, err = module.measure_fps(cam, seconds)
         return name, fps, err
+
+
+class TestFrameIntervalRates(unittest.TestCase):
+    def test_stepwise_interval_min_fps_and_max_fps(self):
+        union = struct.pack("<IIIIII", 333333, 10000000, 2000000, 10000000, 1, 1) + b"\x00" * 4
+
+        def fake_ioctl(fd, request, buf):
+            if request == fc.VIDIOC_ENUM_FRAMEINTERVALS:
+                index, pixelformat, width, height = struct.unpack("<IIII", buf[:16])
+                if index >= 1:
+                    raise OSError(fc.errno.EINVAL, "no more intervals")
+                return struct.pack(fc.FRMIVAL_FMT, index, pixelformat, width, height, fc.V4L2_FRMIVAL_TYPE_STEPWISE, union, b"\x00" * 8)
+            raise AssertionError("unexpected ioctl")
+
+        with mock.patch.object(fc.fcntl, "ioctl", side_effect=fake_ioctl):
+            intervals = fc.enum_frame_intervals(3, MJPG, 1920, 1080)
+
+        self.assertEqual(len(intervals), 1)
+        self.assertAlmostEqual(intervals[0]["max_fps"], 30.0, places=2)
+        self.assertAlmostEqual(intervals[0]["min_fps"], 5.0, places=2)
+
+
+class TestCrashResilience(unittest.TestCase):
+    def test_enotty_on_enum_fmt_is_reported_not_raised(self):
+        def fake_ioctl(fd, request, buf):
+            if request == fc.VIDIOC_QUERYCAP:
+                return struct.pack(fc.CAPABILITY_FMT, b"fake", b"fake cam", b"usb-0", 1, fc.V4L2_CAP_VIDEO_CAPTURE, 0, b"\x00" * 12)
+            if request == fc.VIDIOC_ENUM_FMT:
+                raise OSError(fc.errno.ENOTTY, "not supported")
+            raise AssertionError("unexpected ioctl")
+
+        with mock.patch.object(fc.os, "open", return_value=3), mock.patch.object(fc.os, "close"), mock.patch.object(
+            fc.fcntl, "ioctl", side_effect=fake_ioctl
+        ):
+            formats, err = fc.enumerate_v4l2_modes("/dev/video0")
+
+        self.assertIsNone(err)
+        self.assertEqual(formats, [])
+
+    def test_enodev_mid_enumeration_is_reported_not_raised(self):
+        def fake_ioctl(fd, request, buf):
+            if request == fc.VIDIOC_QUERYCAP:
+                return struct.pack(fc.CAPABILITY_FMT, b"fake", b"fake cam", b"usb-0", 1, fc.V4L2_CAP_VIDEO_CAPTURE, 0, b"\x00" * 12)
+            if request == fc.VIDIOC_ENUM_FMT:
+                raise OSError(fc.errno.ENODEV, "camera unplugged")
+            raise AssertionError("unexpected ioctl")
+
+        with mock.patch.object(fc.os, "open", return_value=3), mock.patch.object(fc.os, "close"), mock.patch.object(
+            fc.fcntl, "ioctl", side_effect=fake_ioctl
+        ):
+            formats, err = fc.enumerate_v4l2_modes("/dev/video0")
+
+        self.assertIsNone(formats)
+        self.assertIn("disappeared", err)
+
+    def test_one_camera_crashing_does_not_stop_enumeration_of_the_others(self):
+        good_ioctl = make_fake_ioctl(FAKE_FORMATS)
+
+        def bad_ioctl(fd, request, buf):
+            if request == fc.VIDIOC_QUERYCAP:
+                raise OSError(fc.errno.EIO, "camera unplugged")
+            raise AssertionError("unexpected ioctl")
+
+        results = []
+        with mock.patch.object(fc.os, "open", return_value=3), mock.patch.object(fc.os, "close"):
+            with mock.patch.object(fc.fcntl, "ioctl", side_effect=bad_ioctl):
+                results.append(fc.enumerate_v4l2_modes("/dev/video0"))
+            with mock.patch.object(fc.fcntl, "ioctl", side_effect=good_ioctl):
+                results.append(fc.enumerate_v4l2_modes("/dev/video1"))
+
+        self.assertIsNone(results[0][0])
+        self.assertIn("disappeared", results[0][1])
+        self.assertIsNotNone(results[1][0])
+        self.assertIsNone(results[1][1])
 
 
 class TestMeasureFps(unittest.TestCase):

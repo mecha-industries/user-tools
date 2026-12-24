@@ -15,7 +15,13 @@ Usage:
   find_cameras.py --out DIR       Where to save test images (default: ./captured_images)
   find_cameras.py --modes         Also show supported pixel formats/sizes/frame rates
                                    (Linux USB cameras only) and a camera node config
-                                   suggestion for each camera, plus a compact summary
+                                   suggestion for each camera, plus a compact summary.
+                                   The suggestion prefers a mode that reaches about 30fps,
+                                   prefers MJPG over other formats when fps is equal (it
+                                   is the node's default and needs no conversion), and
+                                   prefers 1280x720 or 640x480 over larger sizes. If no
+                                   mode reaches about 30fps, it falls back to the fastest
+                                   mode the camera reports.
   find_cameras.py --modes-full    With --modes, show the full mode list instead of
                                    the compact summary
   find_cameras.py --measure-fps   Measure the real achieved frame rate for a few
@@ -71,6 +77,17 @@ FRMSIZE_FMT = "<III24s8s"
 FRMIVAL_FMT = "<IIIII24s8s"
 
 NODE_PIXEL_FORMATS = ("MJPG", "YUYV", "H264")
+TARGET_FPS = 30
+MIN_GOOD_FPS = 25
+PREFERRED_MAX_AREA = 1280 * 720
+
+PICAM_DEFAULT_WIDTH = 360
+PICAM_DEFAULT_HEIGHT = 360
+PICAM_DEFAULT_FPS = 30
+PICAM_DEFAULT_BITRATE = 10_000_000
+
+NOT_LISTED_ERRNOS = (errno.EINVAL, errno.ENOTTY)
+CAMERA_GONE_ERRNOS = (errno.ENODEV, errno.EIO)
 
 
 def fourcc_to_str(value):
@@ -98,7 +115,7 @@ def enum_pixel_formats(fd):
         try:
             out = fcntl.ioctl(fd, VIDIOC_ENUM_FMT, buf)
         except OSError as e:
-            if e.errno == errno.EINVAL:
+            if e.errno in NOT_LISTED_ERRNOS:
                 break
             raise
         _index, _type, flags, description, pixelformat, _mbus, _reserved = struct.unpack(FMTDESC_FMT, out)
@@ -122,7 +139,7 @@ def enum_frame_sizes(fd, pixelformat):
         try:
             out = fcntl.ioctl(fd, VIDIOC_ENUM_FRAMESIZES, buf)
         except OSError as e:
-            if e.errno == errno.EINVAL:
+            if e.errno in NOT_LISTED_ERRNOS:
                 break
             raise
         _index, _pixfmt, size_type, union, _reserved = struct.unpack(FRMSIZE_FMT, out)
@@ -167,7 +184,7 @@ def enum_frame_intervals(fd, pixelformat, width, height):
         try:
             out = fcntl.ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, buf)
         except OSError as e:
-            if e.errno == errno.EINVAL:
+            if e.errno in NOT_LISTED_ERRNOS:
                 break
             raise
         _index, _pixfmt, _w, _h, ival_type, union, _reserved = struct.unpack(FRMIVAL_FMT, out)
@@ -178,8 +195,8 @@ def enum_frame_intervals(fd, pixelformat, width, height):
             index += 1
             continue
         min_num, min_den, max_num, max_den, step_num, step_den = struct.unpack("<IIIIII", union)
-        min_fps = max_den / min_num if min_num else 0
-        max_fps = min_den / max_num if max_num else 0
+        min_fps = max_den / max_num if max_num else 0
+        max_fps = min_den / min_num if min_num else 0
         intervals.append(
             {
                 "type": "stepwise" if ival_type == V4L2_FRMIVAL_TYPE_STEPWISE else "continuous",
@@ -189,6 +206,50 @@ def enum_frame_intervals(fd, pixelformat, width, height):
         )
         return intervals
     return intervals
+
+
+def representative_stepwise_size(size):
+    min_w, max_w = size.get("min_width", 0), size.get("max_width", 0)
+    min_h, max_h = size.get("min_height", 0), size.get("max_height", 0)
+    step_w = size.get("step_width") or 1
+    step_h = size.get("step_height") or 1
+    for width, height in ((1280, 720), (640, 480), (1920, 1080)):
+        if not (min_w <= width <= max_w and min_h <= height <= max_h):
+            continue
+        snapped_w = min_w + round((width - min_w) / step_w) * step_w
+        snapped_h = min_h + round((height - min_h) / step_h) * step_h
+        if min_w <= snapped_w <= max_w and min_h <= snapped_h <= max_h:
+            return snapped_w, snapped_h
+    return max_w, max_h
+
+
+def reported_integer_fps(fps):
+    if fps is None or fps <= 0:
+        return None
+    rounded = round(fps)
+    if rounded <= 0:
+        return None
+    tolerance = max(0.05, fps * 0.01)
+    if abs(fps - rounded) <= tolerance:
+        return rounded
+    return None
+
+
+def best_size_fps(size):
+    rates = size.get("frame_rates") or []
+    best = None
+    for r in rates:
+        if r["type"] == "discrete":
+            candidate = reported_integer_fps(r["fps"])
+        else:
+            lo, hi = r["min_fps"], r["max_fps"]
+            if lo <= TARGET_FPS <= hi:
+                candidate = TARGET_FPS
+            else:
+                candidate = reported_integer_fps(hi)
+        if candidate is not None and (best is None or candidate > best):
+            best = candidate
+    return best
 
 
 def enumerate_v4l2_modes(device_path):
@@ -204,19 +265,35 @@ def enumerate_v4l2_modes(device_path):
         try:
             cap = query_cap(fd)
         except OSError as e:
+            if e.errno == errno.ENOTTY:
+                return None, "driver does not support V4L2 mode enumeration (ENOTTY)"
+            if e.errno in CAMERA_GONE_ERRNOS:
+                return None, f"camera disappeared while querying it: {e}"
             return None, f"VIDIOC_QUERYCAP failed: {e}"
         if not (cap["capabilities"] & V4L2_CAP_VIDEO_CAPTURE):
             return None, "device does not report video capture capability"
-        formats = []
-        for fmt in enum_pixel_formats(fd):
-            sizes = []
-            for size in enum_frame_sizes(fd, fmt["pixelformat"]):
-                entry = dict(size)
-                if size["type"] == "discrete":
-                    entry["frame_rates"] = enum_frame_intervals(fd, fmt["pixelformat"], size["width"], size["height"])
-                sizes.append(entry)
-            formats.append({"fourcc": fmt["fourcc"], "description": fmt["description"], "sizes": sizes})
-        return formats, None
+        try:
+            formats = []
+            for fmt in enum_pixel_formats(fd):
+                sizes = []
+                for size in enum_frame_sizes(fd, fmt["pixelformat"]):
+                    entry = dict(size)
+                    if size["type"] == "discrete":
+                        entry["frame_rates"] = enum_frame_intervals(fd, fmt["pixelformat"], size["width"], size["height"])
+                    else:
+                        rep_w, rep_h = representative_stepwise_size(entry)
+                        entry["representative_width"] = rep_w
+                        entry["representative_height"] = rep_h
+                        entry["frame_rates"] = enum_frame_intervals(fd, fmt["pixelformat"], rep_w, rep_h)
+                    sizes.append(entry)
+                formats.append({"fourcc": fmt["fourcc"], "description": fmt["description"], "sizes": sizes})
+            return formats, None
+        except OSError as e:
+            if e.errno == errno.ENOTTY:
+                return None, "driver does not support V4L2 mode enumeration (ENOTTY)"
+            if e.errno in CAMERA_GONE_ERRNOS:
+                return None, f"camera disappeared while enumerating modes: {e}"
+            return None, f"error enumerating modes: {e}"
     finally:
         os.close(fd)
 
@@ -263,18 +340,21 @@ def print_modes_full(formats):
 
 
 def suggest_v4l2_config(cam, formats):
-    best = None
+    candidates = []
     for fmt in formats:
         if fmt["fourcc"] not in NODE_PIXEL_FORMATS:
             continue
         for size in fmt["sizes"]:
-            if size["type"] != "discrete":
-                continue
-            rates = size.get("frame_rates") or []
-            max_fps = max((r["fps"] for r in rates if r["type"] == "discrete"), default=30)
-            score = size["width"] * size["height"]
-            if best is None or score > best[0]:
-                best = (score, fmt["fourcc"], size["width"], size["height"], int(round(max_fps)) or 30)
+            if size["type"] == "discrete":
+                width, height = size["width"], size["height"]
+            else:
+                width = size.get("representative_width")
+                height = size.get("representative_height")
+                if not width or not height:
+                    continue
+            fps = best_size_fps(size)
+            candidates.append({"fourcc": fmt["fourcc"], "width": width, "height": height, "fps": fps, "area": width * height})
+
     device_note = None
     if cam.get("stable_path"):
         device_path = cam["stable_path"]
@@ -284,12 +364,51 @@ def suggest_v4l2_config(cam, formats):
             f"note: {cam['device']} can change across reboots - no /dev/v4l/by-id path was found for this "
             "camera, so this suggestion uses the unstable device path"
         )
+
+    if not candidates:
+        message = (
+            "no config suggested: none of this camera's reported pixel formats are accepted by the camera "
+            f"node (accepted: {', '.join(NODE_PIXEL_FORMATS)})"
+        )
+        if device_note:
+            message = f"{message}; {device_note}"
+        return None, message
+
+    fast = [c for c in candidates if c["fps"] is not None and c["fps"] >= MIN_GOOD_FPS]
+    fps_note = None
+    if fast:
+        pool = fast
+    else:
+        rated = [c for c in candidates if c["fps"] is not None]
+        if rated:
+            max_fps = max(c["fps"] for c in rated)
+            pool = [c for c in rated if c["fps"] == max_fps]
+            fps_note = f"no mode reaches ~{TARGET_FPS}fps - falling back to the fastest available mode (~{max_fps}fps)"
+        else:
+            pool = candidates
+            fps_note = "camera did not report a usable frame rate for any accepted mode - fps omitted"
+
+    def rank(c):
+        return (
+            0 if c["area"] > PREFERRED_MAX_AREA else 1,
+            1 if c["fourcc"] == "MJPG" else 0,
+            c["fps"] if c["fps"] is not None else -1,
+            c["area"],
+        )
+
+    best = max(pool, key=rank)
+
     source = {"type": "v4l2", "device_path": device_path}
-    if best:
-        _score, fourcc, width, height, fps = best
-        source.update({"width": width, "height": height, "fps": fps, "pixel_format": fourcc})
+    source.update({"width": best["width"], "height": best["height"], "pixel_format": best["fourcc"]})
+    if best["fps"] is not None:
+        source["fps"] = best["fps"]
+    elif fps_note is None:
+        fps_note = "camera did not report a frame rate for this mode - fps omitted"
+
     config = {"source": source}
-    return config, device_note
+    notes = [n for n in (device_note, fps_note) if n]
+    note = "; ".join(notes) if notes else None
+    return config, note
 
 
 FFMPEG_NOT_FOUND = {
@@ -298,22 +417,28 @@ FFMPEG_NOT_FOUND = {
 }
 
 
-def measure_fps(cam, seconds):
+MEASURE_STARTUP_GRACE = 10
+
+
+def measure_fps(cam, seconds, mode=None):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None, FFMPEG_NOT_FOUND.get("darwin" if sys.platform == "darwin" else "linux")
 
     if sys.platform == "darwin":
-        cmd = [ffmpeg, "-f", "avfoundation", "-framerate", "30", "-i", cam["id"], "-t", str(seconds), "-f", "null", "-"]
+        cmd = [ffmpeg, "-nostdin", "-f", "avfoundation", "-framerate", "30", "-i", cam["id"], "-t", str(seconds), "-f", "null", "-"]
     else:
         device = cam["stable_path"] or cam["device"]
-        cmd = [ffmpeg, "-f", "v4l2", "-i", device, "-t", str(seconds), "-f", "null", "-"]
+        cmd = [ffmpeg, "-nostdin"]
+        if mode:
+            cmd += ["-input_format", mode["pixel_format"], "-video_size", f"{mode['width']}x{mode['height']}", "-framerate", str(mode["fps"])]
+        cmd += ["-f", "v4l2", "-i", device, "-t", str(seconds), "-f", "null", "-"]
 
     proc = None
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            _out, err = proc.communicate(timeout=seconds + 2)
+            _out, err = proc.communicate(timeout=seconds + MEASURE_STARTUP_GRACE)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
@@ -335,13 +460,10 @@ def measure_fps(cam, seconds):
     if "Device or resource busy" in err:
         return None, "busy - another process is using this camera"
 
-    fps_matches = re.findall(r"fps=\s*([\d.]+)", err)
     frame_matches = re.findall(r"frame=\s*(\d+)", err)
     last_frame_count = int(frame_matches[-1]) if frame_matches else 0
     if last_frame_count == 0:
         return None, "no frames received from camera"
-    if fps_matches:
-        return float(fps_matches[-1]), None
     return last_frame_count / seconds, None
 
 
@@ -425,7 +547,8 @@ def macos_cameras(warnings):
         return []
     try:
         out = subprocess.run(
-            [ffmpeg, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            [ffmpeg, "-nostdin", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=10,
@@ -467,7 +590,8 @@ def capture_usb(cam, out_path):
     device = cam["stable_path"] or cam["device"]
     try:
         result = subprocess.run(
-            [ffmpeg, "-y", "-f", "v4l2", "-i", device, "-frames:v", "1", out_path],
+            [ffmpeg, "-nostdin", "-y", "-f", "v4l2", "-i", device, "-frames:v", "1", out_path],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -485,7 +609,8 @@ def capture_macos(cam, out_path):
         return False, "ffmpeg not found - install it: brew install ffmpeg"
     try:
         result = subprocess.run(
-            [ffmpeg, "-y", "-f", "avfoundation", "-framerate", "30", "-i", cam["id"], "-frames:v", "1", out_path],
+            [ffmpeg, "-nostdin", "-y", "-f", "avfoundation", "-framerate", "30", "-i", cam["id"], "-frames:v", "1", out_path],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -519,17 +644,27 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--list", action="store_true", help="only list cameras, do not capture")
     p.add_argument("--out", default="./captured_images", help="directory for test images (default: ./captured_images)")
-    p.add_argument("--device", help="only capture this one camera id (see --list for ids)")
+    p.add_argument("--device", help="only operate on this one camera id, for capture/--modes/--measure-fps (see --list for ids)")
     p.add_argument(
         "--modes",
         action="store_true",
         help="show supported pixel formats/sizes/frame rates (Linux USB cameras only) and a "
-        "camera node config suggestion for each camera",
+        "camera node config suggestion for each camera. The suggestion prefers a mode that "
+        "reaches about 30fps, prefers MJPG on a tie (the node's default, passed through "
+        "without conversion), and prefers 1280x720 or 640x480 over larger sizes, falling "
+        "back to the fastest available mode if none reach about 30fps",
     )
-    p.add_argument("--modes-full", action="store_true", help="with --modes, show the full mode list, not a summary")
+    p.add_argument("--modes-full", action="store_true", help="show the full mode list, not a summary (implies --modes)")
     p.add_argument("--measure-fps", action="store_true", help="measure the real achieved frame rate (needs ffmpeg)")
     p.add_argument("--measure-seconds", type=int, default=3, help="seconds to measure frame rate for (default: 3)")
     args = p.parse_args()
+
+    if args.modes_full:
+        args.modes = True
+
+    if args.measure_fps and args.measure_seconds <= 0:
+        print("error: --measure-seconds must be a positive number of seconds", file=sys.stderr)
+        sys.exit(1)
 
     if sys.platform not in ("darwin",) and not sys.platform.startswith("linux"):
         print(f"error: find_cameras.py does not support {sys.platform} - use Linux or macOS", file=sys.stderr)
@@ -547,18 +682,40 @@ def main():
             print("No cameras found.")
         sys.exit(1 if warnings else 0)
 
+    if args.device:
+        cameras = [c for c in cameras if c["id"] == args.device]
+        if not cameras:
+            print(f"error: no camera with id '{args.device}' - see --list for ids", file=sys.stderr)
+            sys.exit(1)
+
     print(f"Found {len(cameras)} camera(s):")
     for cam in cameras:
         extra = f"  stable path: {cam['stable_path']}" if cam.get("stable_path") else ""
         print(f"  [{cam['kind']}] {cam['id']}  {cam['device']}  {cam['name']}{extra}")
 
     mode_failed = False
+    suggested_modes = {}
     if args.modes:
         print("")
         if sys.platform == "darwin":
             print("Modes: not available on macOS - V4L2 mode enumeration is Linux-only.")
         else:
             for cam in cameras:
+                if cam["kind"] == "csi":
+                    print(f"  [{cam['id']}] {cam['device']} (CSI camera)")
+                    print("    suggested camera node config (node defaults, not detected from this camera):")
+                    picam_config = {
+                        "source": {
+                            "type": "picam",
+                            "width": PICAM_DEFAULT_WIDTH,
+                            "height": PICAM_DEFAULT_HEIGHT,
+                            "fps": PICAM_DEFAULT_FPS,
+                            "bitrate": PICAM_DEFAULT_BITRATE,
+                        }
+                    }
+                    for line in json.dumps(picam_config, indent=2).splitlines():
+                        print(f"      {line}")
+                    continue
                 if cam["kind"] != "usb":
                     continue
                 device = cam["stable_path"] or cam["device"]
@@ -572,12 +729,17 @@ def main():
                     print_modes_full(formats)
                 else:
                     print(f"    {summarize_modes(formats)}")
-                config, device_note = suggest_v4l2_config(cam, formats)
+                config, note = suggest_v4l2_config(cam, formats)
+                if config is None:
+                    print(f"    {note}")
+                    mode_failed = True
+                    continue
+                suggested_modes[cam["id"]] = config["source"]
                 print("    suggested camera node config:")
                 for line in json.dumps(config, indent=2).splitlines():
                     print(f"      {line}")
-                if device_note:
-                    print(f"    {device_note}")
+                if note:
+                    print(f"    {note}")
 
     if args.measure_fps:
         print("")
@@ -585,8 +747,13 @@ def main():
             if cam["kind"] == "csi":
                 print(f"  [{cam['id']}] measuring frame rate is not supported for CSI cameras")
                 continue
-            print(f"  [{cam['id']}] measuring for {args.measure_seconds}s...")
-            fps, err = measure_fps(cam, args.measure_seconds)
+            mode = suggested_modes.get(cam["id"])
+            if mode and all(k in mode for k in ("pixel_format", "width", "height", "fps")):
+                print(f"  [{cam['id']}] measuring for {args.measure_seconds}s (mode: {mode['pixel_format']} {mode['width']}x{mode['height']}@{mode['fps']})...")
+            else:
+                mode = None
+                print(f"  [{cam['id']}] measuring for {args.measure_seconds}s...")
+            fps, err = measure_fps(cam, args.measure_seconds, mode)
             if err:
                 print(f"    could not measure: {err}")
                 mode_failed = True
@@ -595,12 +762,6 @@ def main():
 
     if args.list:
         sys.exit(1 if (warnings or mode_failed) else 0)
-
-    if args.device:
-        cameras = [c for c in cameras if c["id"] == args.device]
-        if not cameras:
-            print(f"error: no camera with id '{args.device}' - see --list for ids", file=sys.stderr)
-            sys.exit(1)
 
     os.makedirs(args.out, exist_ok=True)
     print("")
