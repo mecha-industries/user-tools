@@ -15,11 +15,15 @@ Usage:
 """
 
 import argparse
+import os
+import signal
 import sys
 import time
 from pathlib import Path
 
 PERIOD_NS = 20_000_000
+
+PWM_SYSFS_ROOT = Path(os.environ.get("SERVO_TEST_PWM_SYSFS_ROOT", "/sys/class/pwm"))
 START_US = 1500
 MIN_BOUND_US = 500
 MAX_BOUND_US = 2500
@@ -30,11 +34,29 @@ class PwmError(Exception):
     pass
 
 
+class Terminated(Exception):
+    def __init__(self, exit_code):
+        super().__init__(f"terminated, exit code {exit_code}")
+        self.exit_code = exit_code
+
+
+def install_signal_handlers():
+    def _handler(exit_code):
+        def handler(signum, frame):
+            raise Terminated(exit_code)
+
+        return handler
+
+    signal.signal(signal.SIGTERM, _handler(143))
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _handler(129))
+
+
 class PwmChannel:
     def __init__(self, chip: int, channel: int):
         self.chip = chip
         self.channel = channel
-        self.chip_path = Path(f"/sys/class/pwm/pwmchip{chip}")
+        self.chip_path = PWM_SYSFS_ROOT / f"pwmchip{chip}"
         self.channel_path = self.chip_path / f"pwm{channel}"
         self.started = False
         self._we_exported = False
@@ -53,7 +75,7 @@ class PwmChannel:
 
     def start(self):
         if not self.chip_path.exists():
-            existing = sorted(p.name for p in Path("/sys/class/pwm").glob("pwmchip*")) if Path("/sys/class/pwm").exists() else []
+            existing = sorted(p.name for p in PWM_SYSFS_ROOT.glob("pwmchip*")) if PWM_SYSFS_ROOT.exists() else []
             available = ", ".join(existing) if existing else "none"
             raise PwmError(
                 f"pwmchip{self.chip} not found (available: {available}). "
@@ -142,12 +164,7 @@ def main():
         print("error: servo_calibrate.py only works on Linux (needs /sys/class/pwm) - run it on the robot's Pi", file=sys.stderr)
         sys.exit(1)
 
-    ch = PwmChannel(args.chip, args.channel)
-    try:
-        ch.start()
-    except PwmError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
+    install_signal_handlers()
 
     pulse_us = START_US
     min_marked = None
@@ -158,6 +175,19 @@ def main():
     print(f"Servo on pwmchip{args.chip}/pwm{args.channel}, starting at {pulse_us}us (centre).")
     print(f"Commands: + / - step by {step}us, s N set to N us, min/max/centre mark the current position, q done, Ctrl+C aborts without printing config.")
 
+    ch = PwmChannel(args.chip, args.channel)
+    try:
+        ch.start()
+    except PwmError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Terminated as e:
+        sys.exit(e.exit_code)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+    aborted = False
+    exit_code = 0
     try:
         ch.set_pulse_us(pulse_us)
         while True:
@@ -202,11 +232,23 @@ def main():
                 continue
             ch.set_pulse_us(pulse_us)
     except KeyboardInterrupt:
-        print("\nAborted - no config printed.")
-        ch.stop()
-        sys.exit(1)
+        aborted = True
+        exit_code = 130
+    except Terminated as e:
+        aborted = True
+        exit_code = e.exit_code
     finally:
-        ch.stop()
+        try:
+            ch.stop()
+        except BaseException:
+            pass
+
+    if aborted:
+        try:
+            print("\nAborted - no config printed.")
+        except OSError:
+            pass
+        sys.exit(exit_code)
 
     print("")
     if min_marked is not None and max_marked is not None and min_marked < max_marked:
