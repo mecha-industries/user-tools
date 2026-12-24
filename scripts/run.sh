@@ -89,14 +89,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-forward_term() {
-    cleanup
-    exit 143
-}
-
-trap : INT
-trap forward_term TERM
-
 URL="$BASE_URL/$TOOLS_REF/scripts/tools/robot/$FILE"
 DEST="$TMP_DIR/$FILE"
 
@@ -117,25 +109,18 @@ if [ ! -s "$DEST" ]; then
     exit 1
 fi
 
-HAVE_TTY=0
-if ( : < /dev/tty ) 2>/dev/null; then
-    HAVE_TTY=1
-fi
+RUNNER_PID=$$
+(
+    trap '' INT TERM HUP
+    while kill -0 "$RUNNER_PID" 2>/dev/null; do sleep 1; done
+    rm -rf "$TMP_DIR"
+) </dev/null >/dev/null 2>&1 &
 
-if [ "$HAVE_TTY" = 1 ]; then
-    if "$INTERP" "$DEST" "$@" < /dev/tty; then
-        EXIT_CODE=0
-    else
-        EXIT_CODE=$?
-    fi
-else
-    if "$INTERP" "$DEST" "$@"; then
-        EXIT_CODE=0
-    else
-        EXIT_CODE=$?
-    fi
+trap - EXIT INT TERM
+if ( : < /dev/tty ) 2>/dev/null; then
+    exec "$INTERP" "$DEST" "$@" < /dev/tty
 fi
-exit "$EXIT_CODE"
+exec "$INTERP" "$DEST" "$@"
 }
 
 main "$@"

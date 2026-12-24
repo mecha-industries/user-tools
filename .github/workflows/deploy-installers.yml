@@ -1,0 +1,44 @@
+name: Deploy Installers
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - scripts/install.sh
+      - scripts/install-launcher.sh
+      - scripts/ci/check-installers.sh
+      - scripts/ci/publish-installers.sh
+      - .github/workflows/deploy-installers.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-installers
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Check and publish installers
+    runs-on: arc-user-tools
+    timeout-minutes: 10
+    steps:
+      - name: Refuse any ref other than refs/heads/main
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "This workflow only publishes from refs/heads/main, got '${{ github.ref }}'" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run installer gate
+        run: bash scripts/ci/check-installers.sh
+
+      - name: Publish installers
+        env:
+          MECHA10_RELEASE_TOKEN: ${{ secrets.MECHA10_RELEASE_TOKEN }}
+          API_BASE: ${{ vars.MECHA10_API_URL || 'https://mecha.industries/api' }}
+        run: bash scripts/ci/publish-installers.sh

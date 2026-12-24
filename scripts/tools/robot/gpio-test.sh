@@ -41,7 +41,18 @@ EOF
 }
 
 ALL_PINS="4 5 6 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27"
+
+# label|pin=role,pin=role,... - role is "active" or "idle" relative to the board's polarity
+VIAM_STEPS="left fwd|19=active
+left back|13=active
+right fwd|6=active
+right back|5=active"
 VIAM_PINS="5 6 13 19"
+
+L298N_STEPS="motor A forward|18=active,17=active,27=idle
+motor A reverse|18=active,17=idle,27=active
+motor B forward|12=active,22=active,23=idle
+motor B reverse|12=active,22=idle,23=active"
 L298N_PINS="12 17 18 22 23 27"
 
 BOARD=""
@@ -85,13 +96,16 @@ if ! command -v gpiodetect >/dev/null 2>&1; then
 fi
 
 ACTIVE_LOW=0
+STEPS=""
 case "$BOARD" in
     viam)
         TEST_PINS="$VIAM_PINS"
+        STEPS="$VIAM_STEPS"
         ACTIVE_LOW=1
         ;;
     l298n)
         TEST_PINS="$L298N_PINS"
+        STEPS="$L298N_STEPS"
         ;;
     "")
         if [ -n "$PIN_ARG" ]; then
@@ -147,7 +161,15 @@ fi
 echo "Detected libgpiod major version: $LIBGPIOD_MAJOR"
 echo ""
 
-if ! gpioget "$CHIPNAME" "$(echo "$TEST_PINS" | awk '{print $1}')" >/dev/null 2>&1; then
+PROBE_PIN="$(echo "$TEST_PINS" | awk '{print $1}')"
+if [ "$LIBGPIOD_MAJOR" -ge 2 ]; then
+    PROBE_OK=1
+    gpioget -c "$CHIPNAME" "$PROBE_PIN" >/dev/null 2>&1 || PROBE_OK=0
+else
+    PROBE_OK=1
+    gpioget "$CHIPNAME" "$PROBE_PIN" >/dev/null 2>&1 || PROBE_OK=0
+fi
+if [ "$PROBE_OK" -ne 1 ]; then
     echo "error: cannot access $CHIPNAME - check permissions (sudo usermod -aG gpio \$USER, then re-login) or wiring" >&2
     exit 1
 fi
@@ -155,6 +177,7 @@ echo "GPIO access verified"
 echo ""
 
 SETTER_PID=""
+SETTER_ERR="$(mktemp)"
 
 stop_setter() {
     if [ -n "$SETTER_PID" ] && kill -0 "$SETTER_PID" 2>/dev/null; then
@@ -164,22 +187,46 @@ stop_setter() {
     SETTER_PID=""
 }
 
+STOPPING=0
+
 cleanup() {
+    STOPPING=1
     stop_setter
+    rm -f "$SETTER_ERR"
     echo ""
     echo "Pins released."
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+
+stop_signal() {
+    if [ "$STOPPING" -eq 1 ]; then
+        return
+    fi
+    STOPPING=1
+    exit "$1"
+}
+trap 'stop_signal 130' INT
+trap 'stop_signal 143' TERM
+trap 'stop_signal 129' HUP
 
 set_pins() {
     stop_setter
+    : > "$SETTER_ERR"
     if [ "$LIBGPIOD_MAJOR" -ge 2 ]; then
-        gpioset -c "$CHIPNAME" "$@" &
+        gpioset -c "$CHIPNAME" "$@" >"$SETTER_ERR" 2>&1 &
     else
-        gpioset --mode=signal "$CHIPNAME" "$@" &
+        gpioset --mode=signal "$CHIPNAME" "$@" >"$SETTER_ERR" 2>&1 &
     fi
     SETTER_PID=$!
     sleep 0.3
+    if ! kill -0 "$SETTER_PID" 2>/dev/null; then
+        wait "$SETTER_PID" 2>/dev/null
+        RC=$?
+        echo "error: gpioset exited immediately (rc=$RC) - pins were NOT driven" >&2
+        cat "$SETTER_ERR" >&2
+        SETTER_PID=""
+        exit 1
+    fi
 }
 
 idle_value() {
@@ -218,26 +265,63 @@ mapfile -t baseline < <(baseline_pairs)
 set_pins "${baseline[@]}"
 sleep 1
 
-for pin in $TEST_PINS; do
-    echo "========================================"
-    echo "TEST: pin $pin -> ACTIVE ($ACTIVE), others idle ($IDLE)"
-    echo "========================================"
-    pairs=()
-    for p in $TEST_PINS; do
-        if [ "$p" = "$pin" ]; then
-            pairs+=("$p=$ACTIVE")
-        else
-            pairs+=("$p=$IDLE")
-        fi
-    done
-    set_pins "${pairs[@]}"
-    sleep 2
+if [ -n "$STEPS" ]; then
+    while IFS= read -r step; do
+        [ -n "$step" ] || continue
+        LABEL="${step%%|*}"
+        ROLES="${step#*|}"
+        echo "========================================"
+        echo "TEST: $LABEL"
+        echo "========================================"
+        pairs=()
+        for p in $TEST_PINS; do
+            ROLE="idle"
+            for r in $(echo "$ROLES" | tr ',' ' '); do
+                rp="${r%%=*}"
+                rv="${r#*=}"
+                if [ "$rp" = "$p" ]; then
+                    ROLE="$rv"
+                fi
+            done
+            if [ "$ROLE" = "active" ]; then
+                pairs+=("$p=$ACTIVE")
+            else
+                pairs+=("$p=$IDLE")
+            fi
+        done
+        set_pins "${pairs[@]}"
+        sleep 2
 
-    echo ">>> back to idle <<<"
-    mapfile -t baseline < <(baseline_pairs)
-    set_pins "${baseline[@]}"
-    sleep 0.5
-    echo ""
-done
+        echo ">>> back to idle <<<"
+        mapfile -t baseline < <(baseline_pairs)
+        set_pins "${baseline[@]}"
+        sleep 0.5
+        echo ""
+    done <<EOF
+$STEPS
+EOF
+else
+    for pin in $TEST_PINS; do
+        echo "========================================"
+        echo "TEST: pin $pin -> ACTIVE ($ACTIVE), others idle ($IDLE)"
+        echo "========================================"
+        pairs=()
+        for p in $TEST_PINS; do
+            if [ "$p" = "$pin" ]; then
+                pairs+=("$p=$ACTIVE")
+            else
+                pairs+=("$p=$IDLE")
+            fi
+        done
+        set_pins "${pairs[@]}"
+        sleep 2
+
+        echo ">>> back to idle <<<"
+        mapfile -t baseline < <(baseline_pairs)
+        set_pins "${baseline[@]}"
+        sleep 0.5
+        echo ""
+    done
+fi
 
 echo "=== TESTS COMPLETE ==="

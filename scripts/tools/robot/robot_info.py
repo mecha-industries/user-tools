@@ -115,29 +115,50 @@ def mem_free_mb():
     return None
 
 
+def is_raspberry_pi():
+    model = read_text("/proc/device-tree/model")
+    return model is not None and "raspberry pi" in model.lower()
+
+
+def is_usb_video_device(name):
+    device_link = f"/sys/class/video4linux/{name}/device"
+    try:
+        real = os.path.realpath(device_link)
+    except OSError:
+        return False
+    return "/usb" in real
+
+
 DEVICE_NODES = {
     "i2c": ("/dev/i2c-*", "i2c", "dtparam=i2c_arm=on in /boot/firmware/config.txt, then reboot"),
     "spi": ("/dev/spidev*", "spi", "dtparam=spi=on in /boot/firmware/config.txt, then reboot"),
     "pwm": ("/sys/class/pwm/pwmchip*", "gpio", "dtoverlay=pwm-2chan in /boot/firmware/config.txt, then reboot"),
-    "gpio": ("/dev/gpiochip*", "gpio", "install libgpiod tools: sudo apt install gpiod"),
+    "gpio": ("/dev/gpiochip*", "gpio", None),
 }
 
 
 def device_node_report():
+    on_pi = is_raspberry_pi()
     report = {}
-    for name, (pattern, group, fix) in DEVICE_NODES.items():
+    for name, (pattern, group, pi_enable_hint) in DEVICE_NODES.items():
         matches = sorted(glob.glob(pattern))
         if not matches:
-            report[name] = {"present": False, "accessible": False, "fix": f"not found - enable it: {fix}"}
+            if pi_enable_hint and on_pi:
+                fix = f"not found - enable it: {pi_enable_hint}"
+            elif name == "gpio":
+                fix = "not found - no GPIO chip device on this system (installing gpiod will not create one)"
+            else:
+                fix = "not found"
+            report[name] = {"present": False, "accessible": False, "fix": fix}
             continue
-        accessible = True
-        for match in matches:
-            if not os.access(match, os.R_OK | os.W_OK):
-                accessible = False
-                break
-        entry = {"present": True, "nodes": matches, "accessible": accessible}
-        if not accessible:
-            entry["fix"] = f"permission denied - add your user to the {group} group: sudo usermod -aG {group} $USER"
+        accessible_nodes = [m for m in matches if os.access(m, os.R_OK | os.W_OK)]
+        inaccessible_nodes = [m for m in matches if m not in accessible_nodes]
+        entry = {"present": True, "nodes": matches, "accessible": len(accessible_nodes) > 0}
+        if inaccessible_nodes:
+            entry["fix"] = (
+                f"permission denied on {', '.join(os.path.basename(n) for n in inaccessible_nodes)} - "
+                f"add your user to the {group} group: sudo usermod -aG {group} $USER"
+            )
         report[name] = entry
     return report
 
@@ -145,36 +166,26 @@ def device_node_report():
 def group_membership():
     wanted = ["gpio", "i2c", "dialout", "video"]
     try:
-        user_groups = {g.gr_name for g in grp.getgrall() if os.getlogin() in g.gr_mem}
+        current_gids = set(os.getgroups())
     except OSError:
-        user_groups = set()
-    try:
-        import pwd
-
-        primary_gid = os.getgid()
-        primary_name = grp.getgrgid(primary_gid).gr_name
-        user_groups.add(primary_name)
-    except (KeyError, OSError):
-        pass
+        current_gids = set()
     result = {}
     for name in wanted:
         try:
-            grp.getgrnam(name)
-            exists = True
+            gid = grp.getgrnam(name).gr_gid
         except KeyError:
-            exists = False
-        if not exists:
             result[name] = "could not check (group does not exist on this system)"
-        else:
-            result[name] = "member" if name in user_groups else f"not a member - fix: sudo usermod -aG {name} $USER"
+            continue
+        result[name] = "member" if gid in current_gids else f"not a member - fix: sudo usermod -aG {name} $USER"
     return result
 
 
 def usb_serial_ports():
     if sys.platform.startswith("linux"):
-        return sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+        return sorted(os.path.basename(p) for p in glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
     if sys.platform == "darwin":
-        return sorted(p for p in glob.glob("/dev/cu.*") if "Bluetooth" not in p and "debug" not in p.lower())
+        matches = [p for p in glob.glob("/dev/cu.*") if "Bluetooth" not in p and "debug" not in p.lower()]
+        return [f"usb-serial-{i}" for i in range(len(matches))]
     return []
 
 
@@ -183,7 +194,14 @@ def camera_count():
         video_dir = "/sys/class/video4linux"
         if not os.path.isdir(video_dir):
             return 0
-        return len(os.listdir(video_dir))
+        count = 0
+        for name in os.listdir(video_dir):
+            index = read_text(os.path.join(video_dir, name, "index"))
+            if index is not None and index != "0":
+                continue
+            if is_usb_video_device(name):
+                count += 1
+        return count
     return None
 
 
@@ -191,7 +209,7 @@ EXTERNAL_TOOLS = ["gpiodetect", "gpioget", "gpioset", "ffmpeg", "rpicam-still", 
 
 
 def tool_report():
-    return {tool: (shutil.which(tool) or "not found") for tool in EXTERNAL_TOOLS}
+    return {tool: ("found" if shutil.which(tool) else "not found") for tool in EXTERNAL_TOOLS}
 
 
 def mecha10_status():
@@ -212,7 +230,7 @@ def build_report():
         "mem_available_mb": mem_free_mb(),
         "devices": device_node_report(),
         "groups": group_membership(),
-        "usb_serial_ports": [os.path.basename(p) for p in usb_serial_ports()],
+        "usb_serial_ports": usb_serial_ports(),
         "camera_count": camera_count(),
         "tools": tool_report(),
         "mecha10": mecha10_status(),

@@ -31,6 +31,20 @@ def read_text(path):
         return None
 
 
+def is_raspberry_pi():
+    model = read_text("/proc/device-tree/model")
+    return model is not None and "raspberry pi" in model.lower()
+
+
+def is_usb_video_device(name):
+    device_link = f"/sys/class/video4linux/{name}/device"
+    try:
+        real = os.path.realpath(device_link)
+    except OSError:
+        return False
+    return "/usb" in real
+
+
 def linux_usb_cameras():
     video_dir = "/sys/class/video4linux"
     if not os.path.isdir(video_dir):
@@ -41,6 +55,8 @@ def linux_usb_cameras():
         index_path = os.path.join(video_dir, name, "index")
         index = read_text(index_path)
         if index is not None and index != "0":
+            continue
+        if not is_usb_video_device(name):
             continue
         cap_name = read_text(os.path.join(video_dir, name, "name")) or "unknown"
         stable = None
@@ -56,15 +72,20 @@ def linux_usb_cameras():
     return cameras
 
 
-def linux_csi_cameras():
+def linux_csi_cameras(warnings):
+    if not is_raspberry_pi():
+        return []
     rpicam_hello = shutil.which("rpicam-hello")
     if not rpicam_hello:
+        warnings.append("could not check for Pi CSI cameras: rpicam-hello not found - install it: sudo apt install rpicam-apps")
         return []
     try:
         out = subprocess.run([rpicam_hello, "--list-cameras"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        warnings.append(f"could not check for Pi CSI cameras: rpicam-hello failed to run: {e}")
         return []
     if out.returncode != 0:
+        warnings.append("could not check for Pi CSI cameras: rpicam-hello exited with an error")
         return []
     cameras = []
     for line in out.stdout.splitlines():
@@ -75,9 +96,10 @@ def linux_csi_cameras():
     return cameras
 
 
-def macos_cameras():
+def macos_cameras(warnings):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
+        warnings.append("could not check for cameras: ffmpeg not found - install it: brew install ffmpeg")
         return []
     try:
         out = subprocess.run(
@@ -108,11 +130,11 @@ def macos_cameras():
     return cameras
 
 
-def list_cameras():
+def list_cameras(warnings):
     if sys.platform.startswith("linux"):
-        return linux_usb_cameras() + linux_csi_cameras()
+        return linux_usb_cameras() + linux_csi_cameras(warnings)
     if sys.platform == "darwin":
-        return macos_cameras()
+        return macos_cameras(warnings)
     return None
 
 
@@ -141,7 +163,7 @@ def capture_macos(cam, out_path):
         return False, "ffmpeg not found - install it: brew install ffmpeg"
     try:
         result = subprocess.run(
-            [ffmpeg, "-y", "-f", "avfoundation", "-i", cam["id"], "-frames:v", "1", out_path],
+            [ffmpeg, "-y", "-f", "avfoundation", "-framerate", "30", "-i", cam["id"], "-frames:v", "1", out_path],
             capture_output=True,
             text=True,
             timeout=15,
@@ -175,16 +197,24 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--list", action="store_true", help="only list cameras, do not capture")
     p.add_argument("--out", default="./captured_images", help="directory for test images (default: ./captured_images)")
+    p.add_argument("--device", help="only capture this one camera id (see --list for ids)")
     args = p.parse_args()
 
     if sys.platform not in ("darwin",) and not sys.platform.startswith("linux"):
         print(f"error: find_cameras.py does not support {sys.platform} - use Linux or macOS", file=sys.stderr)
         sys.exit(1)
 
-    cameras = list_cameras()
+    warnings = []
+    cameras = list_cameras(warnings)
+    for w in warnings:
+        print(f"warning: {w}", file=sys.stderr)
+
     if not cameras:
-        print("No cameras found.")
-        return
+        if warnings:
+            print("No cameras found (some checks could not run - see warnings above).")
+        else:
+            print("No cameras found.")
+        sys.exit(1 if warnings else 0)
 
     print(f"Found {len(cameras)} camera(s):")
     for cam in cameras:
@@ -192,7 +222,13 @@ def main():
         print(f"  [{cam['kind']}] {cam['id']}  {cam['device']}  {cam['name']}{extra}")
 
     if args.list:
-        return
+        sys.exit(1 if warnings else 0)
+
+    if args.device:
+        cameras = [c for c in cameras if c["id"] == args.device]
+        if not cameras:
+            print(f"error: no camera with id '{args.device}' - see --list for ids", file=sys.stderr)
+            sys.exit(1)
 
     os.makedirs(args.out, exist_ok=True)
     print("")
@@ -215,6 +251,8 @@ def main():
 
     print("")
     print(f"Summary: {len(succeeded)} succeeded, {len(failed)} failed")
+    if failed or warnings:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

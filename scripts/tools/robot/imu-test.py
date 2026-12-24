@@ -107,7 +107,15 @@ def main():
             )
             sys.exit(1)
 
-        who_am_i = bus.read_byte_data(args.address, WHO_AM_I)
+        try:
+            who_am_i = bus.read_byte_data(args.address, WHO_AM_I)
+        except OSError:
+            print(
+                f"error: no device acknowledged at address {hex(args.address)} on bus {args.bus} - "
+                "check wiring and run i2c-test.sh first to confirm detection and the correct bus/address.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if who_am_i != EXPECTED_WHO_AM_I:
             print(
                 f"warning: WHO_AM_I returned {hex(who_am_i)}, expected {hex(EXPECTED_WHO_AM_I)} "

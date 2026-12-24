@@ -1,6 +1,6 @@
 # Mecha10 User Tools
 
-[![CI](https://github.com/mecha-industries/user-tools/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mecha-industries/user-tools/actions/workflows/ci.yml) ![License](https://img.shields.io/badge/license-Unknown-blue) ![Last commit](https://img.shields.io/github/last-commit/mecha-industries/user-tools) ![Top language](https://img.shields.io/github/languages/top/mecha-industries/user-tools)
+[![CI](https://github.com/mecha-industries/user-tools/actions/workflows/pr.yml/badge.svg?branch=main)](https://github.com/mecha-industries/user-tools/actions/workflows/pr.yml) ![License](https://img.shields.io/badge/license-Unknown-blue) ![Last commit](https://img.shields.io/github/last-commit/mecha-industries/user-tools) ![Top language](https://img.shields.io/github/languages/top/mecha-industries/user-tools)
 
 Public distribution repository for the Mecha10 CLI and Launcher binaries, and for the
 robot setup/diagnostic tools used to bring up a new mecha10 robot.
@@ -102,3 +102,8 @@ before running them.**
 Build and publish scripts are in the [mecha10 monorepo](https://github.com/mecha-industries/mecha10).
 
 See [`scripts/README.md`](https://github.com/mecha-industries/mecha10/blob/main/scripts/README.md) in that repository for release instructions.
+
+`scripts/install.sh` and `scripts/install-launcher.sh` are self-contained — no sourced helpers —
+because they're served live at `https://mecha.industries/api/install.sh` and
+`/api/install-launcher.sh` for `curl | sh`. `.github/workflows/deploy-installers.yml` publishes
+them to that API whenever they change on a push to main.
