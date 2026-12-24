@@ -8,6 +8,7 @@ unexported before this runs.
 """
 
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
@@ -15,16 +16,48 @@ from pathlib import Path
 MID_US = 1500
 PERIOD_NS = 20_000_000
 
+PWM_SYSFS_ROOT = Path("/sys/class/pwm")
+
 
 class PwmError(Exception):
     pass
+
+
+class Terminated(Exception):
+    def __init__(self, exit_code):
+        super().__init__(f"terminated, exit code {exit_code}")
+        self.exit_code = exit_code
+
+
+_stopping = False
+
+
+def enter_stopping():
+    global _stopping
+    _stopping = True
+
+
+def install_signal_handlers():
+    def _handler(exit_code):
+        def handler(signum, frame):
+            if _stopping:
+                return
+            enter_stopping()
+            raise Terminated(exit_code)
+
+        return handler
+
+    signal.signal(signal.SIGINT, _handler(130))
+    signal.signal(signal.SIGTERM, _handler(143))
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _handler(129))
 
 
 class PwmChannel:
     def __init__(self, chip: int, channel: int):
         self.chip = chip
         self.channel = channel
-        self.chip_path = Path(f"/sys/class/pwm/pwmchip{chip}")
+        self.chip_path = PWM_SYSFS_ROOT / f"pwmchip{chip}"
         self.channel_path = self.chip_path / f"pwm{channel}"
         self.started = False
         self._we_exported = False
@@ -43,7 +76,7 @@ class PwmChannel:
 
     def start(self):
         if not self.chip_path.exists():
-            existing = sorted(p.name for p in Path("/sys/class/pwm").glob("pwmchip*")) if Path("/sys/class/pwm").exists() else []
+            existing = sorted(p.name for p in PWM_SYSFS_ROOT.glob("pwmchip*")) if PWM_SYSFS_ROOT.exists() else []
             available = ", ".join(existing) if existing else "none"
             raise PwmError(
                 f"pwmchip{self.chip} not found (available: {available}). "
@@ -61,8 +94,8 @@ class PwmChannel:
                     raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} did not appear after export")
             self._retry_write(self.channel_path / "period", str(PERIOD_NS))
             self._retry_write(self.channel_path / "duty_cycle", "0")
-            self._retry_write(self.channel_path / "enable", "1")
             self._we_enabled = True
+            self._retry_write(self.channel_path / "enable", "1")
             self.started = True
         except PermissionError:
             self._undo_partial_start()
@@ -80,6 +113,7 @@ class PwmChannel:
             raise
 
     def _undo_partial_start(self):
+        enter_stopping()
         if self._we_enabled:
             try:
                 (self.channel_path / "enable").write_text("0")
@@ -97,6 +131,7 @@ class PwmChannel:
         (self.channel_path / "duty_cycle").write_text(str(pulse_us * 1000))
 
     def stop(self):
+        enter_stopping()
         if not self.started:
             return
         try:
@@ -113,15 +148,23 @@ class PwmChannel:
             self._we_enabled = False
 
 
+def stop_all(channels):
+    enter_stopping()
+    for ch in channels:
+        try:
+            ch.stop()
+        except BaseException:
+            pass
+
+
 def start_channels(channels):
     started = []
     try:
         for ch in channels:
             ch.start()
             started.append(ch)
-    except PwmError:
-        for ch in started:
-            ch.stop()
+    except BaseException:
+        stop_all(started)
         raise
     return started
 
@@ -152,12 +195,9 @@ def main():
         print("error: servo_test.py only works on Linux (needs /sys/class/pwm) - run it on the robot's Pi", file=sys.stderr)
         sys.exit(1)
 
+    install_signal_handlers()
+
     channels = [PwmChannel(chip, channel) for chip, channel in args.channels]
-    try:
-        channels = start_channels(channels)
-    except PwmError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
 
     def move(us):
         for ch in channels:
@@ -166,6 +206,18 @@ def main():
     targets = [MID_US, args.max_us, args.min_us, MID_US]
     segment = args.duration / (len(targets) - 1)
     ticks = max(1, int(segment / args.tick))
+
+    try:
+        channels = start_channels(channels)
+    except PwmError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Terminated as e:
+        sys.exit(e.exit_code)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+    exit_code = 0
     try:
         print(f"channels {args.channels} -> {MID_US}us")
         move(MID_US)
@@ -178,9 +230,13 @@ def main():
         time.sleep(args.settle)
     except KeyboardInterrupt:
         print()
+        exit_code = 130
+    except Terminated as e:
+        exit_code = e.exit_code
     finally:
-        for ch in channels:
-            ch.stop()
+        stop_all(channels)
+
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
