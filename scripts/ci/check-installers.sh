@@ -7,21 +7,31 @@
 #   - file is non-empty
 #   - first line is exactly "#!/bin/sh"
 #   - "sh -n" accepts it
-#   - it sources no other file (must be fully self-contained for `curl | sh`)
+#   - it sources no other file (must be fully self-contained for `curl | sh`),
+#     except install-launcher.sh's single, deliberate `. "$ENV_FILE"` line
 #   - the last non-blank line is exactly 'main "$@"'
-#   - piped into sh, dash and bash against a local fake API server, the
-#     stub binary it serves lands in the install directory
-#   - a copy of the file truncated at several offsets installs nothing
+#   - fed into sh, dash and bash via stdin (the way `curl | sh` actually
+#     invokes it) against a local fake API server, the stub binary it serves
+#     lands in the install directory
+#   - a copy of the file truncated at many byte offsets (including inside the
+#     main() function body and just before the final 'main "$@"' call)
+#     installs nothing and downloads nothing
 #
-# Needs no network access: the fake API server only listens on 127.0.0.1.
+# Needs no network access: the fake API server only listens on 127.0.0.1 and
+# picks its own free port.
 #
-# Prints the reason for every failure, distinguishes "could not check" from
-# "check failed", and ends with a line of the form "RESULT: n passed, m failed".
+# Prints the reason for every failure, distinguishes "could not check" (a
+# required tool is missing on this runner) from "check failed", and ends with
+# a line of the form "RESULT: n passed, m failed, k could not check". A
+# could-not-check condition is NOT a pass: this gate stands in front of a
+# production publish, so exit is non-zero whenever k > 0, even if n failed
+# is 0.
 
 set -uo pipefail
 
 PASS=0
 FAIL=0
+SKIPPED=0
 
 pass() {
     PASS=$((PASS + 1))
@@ -34,11 +44,39 @@ fail() {
 }
 
 skip() {
+    SKIPPED=$((SKIPPED + 1))
     printf 'SKIP (could not check): %s\n' "$1"
 }
 
+# The only line a current installer is allowed to source. Broadened below to
+# also catch `. file`, `. "$VAR/path"` (any var name, not just
+# script_dir/SCRIPT_DIR) and `source file` forms.
+ALLOWED_SOURCE_LINE='. "$ENV_FILE"'
+
+check_sources_other_file() {
+    local file="$1"
+    local matched trimmed bad_lines
+
+    bad_lines=""
+    while IFS= read -r matched; do
+        [ -z "$matched" ] && continue
+        trimmed="$(printf '%s' "$matched" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [ "$trimmed" = "$ALLOWED_SOURCE_LINE" ]; then
+            continue
+        fi
+        bad_lines="${bad_lines}${bad_lines:+; }$trimmed"
+    done < <(grep -v '^[[:space:]]*#' "$file" | grep -E '(^[[:space:]]*|[;&|][[:space:]]*)(\.|source)[[:space:]]+[^[:space:]]' || true)
+
+    if [ -n "$bad_lines" ]; then
+        fail "$file: appears to source another file — installers must be self-contained: $bad_lines"
+        return 1
+    fi
+    return 0
+}
+
 check_static() {
-    file="$1"
+    local file="$1"
+    local first_line last_line
 
     if [ ! -s "$file" ]; then
         fail "$file: file is empty or missing"
@@ -60,10 +98,7 @@ check_static() {
     fi
     rm -f /tmp/check-installers.syn.$$
 
-    if grep -Eq '(^|[^#[:alnum:]_])(\.|source)[[:space:]]+("?\$(script_dir|SCRIPT_DIR)|[./])' "$file" \
-        || grep -q 'install-common' "$file"; then
-        fail "$file: appears to source another file — installers must be self-contained"
-    else
+    if check_sources_other_file "$file"; then
         pass "$file: sources no other file"
     fi
 
@@ -76,9 +111,9 @@ check_static() {
 }
 
 start_fake_api() {
-    port="$1"
-    workdir="$2"
-    binary_name="$3"
+    local workdir="$1"
+    local binary_name="$2"
+    local archive_dir
 
     archive_dir="$workdir/archive"
     mkdir -p "$archive_dir"
@@ -93,14 +128,13 @@ EOF
     chmod +x "$archive_dir/$binary_name"
     (cd "$archive_dir" && tar -czf "$workdir/archive.tar.gz" "$binary_name")
 
-    python3 - "$port" "$workdir/archive.tar.gz" > "$workdir/server.log" 2>&1 &
-    server_py=$!
-    cat <<PYEOF > "$workdir/server.py"
+    cat <<'PYEOF' > "$workdir/server.py"
 import http.server
 import sys
 
-PORT = int(sys.argv[1])
-ARCHIVE = sys.argv[2]
+ARCHIVE = sys.argv[1]
+PORT_FILE = sys.argv[2]
+DOWNLOAD_LOG = sys.argv[3]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
@@ -110,6 +144,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/api/downloads/"):
+            with open(DOWNLOAD_LOG, "a") as log:
+                log.write(self.path + "\n")
             with open(ARCHIVE, "rb") as f:
                 data = f.read()
             self.send_response(200)
@@ -124,24 +160,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-http.server.HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(PORT_FILE, "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
 PYEOF
-    kill "$server_py" >/dev/null 2>&1 || true
-    python3 "$workdir/server.py" "$port" "$workdir/archive.tar.gz" > "$workdir/server.log" 2>&1 &
+    : > "$workdir/downloads.log"
+    python3 "$workdir/server.py" "$workdir/archive.tar.gz" "$workdir/port" "$workdir/downloads.log" \
+        > "$workdir/server.log" 2>&1 &
     echo $!
 }
 
-wait_for_port() {
-    port="$1"
-    tries=0
+wait_for_fake_api_port() {
+    local workdir="$1"
+    local tries=0
     while [ "$tries" -lt 50 ]; do
-        if command -v curl >/dev/null 2>&1 && curl -sf "http://127.0.0.1:$port/" >/dev/null 2>&1; then
+        if [ -s "$workdir/port" ]; then
+            cat "$workdir/port"
             return 0
         fi
-        if command -v curl >/dev/null 2>&1; then
-            : # 404 on / is still "server is up"; curl -sf treats 404 as failure, so also accept connection refused vs reset
-        fi
-        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && exec 3<&- 3>&- && return 0
         tries=$((tries + 1))
         sleep 0.1
     done
@@ -149,10 +186,11 @@ wait_for_port() {
 }
 
 run_install() {
-    shell="$1"
-    file="$2"
-    binary_name="$3"
-    port="$4"
+    local shell="$1"
+    local file="$2"
+    local binary_name="$3"
+    local port="$4"
+    local workdir home_dir install_dir status
 
     if ! command -v "$shell" >/dev/null 2>&1; then
         skip "$file via $shell: $shell not installed on this runner"
@@ -173,41 +211,70 @@ run_install() {
         export MECHA10_INSTALL_DIR
         MECHA10_NO_SERVICE=1
         export MECHA10_NO_SERVICE
-        "$shell" "$file" >"$workdir/run.log" 2>&1
+        "$shell" < "$file" >"$workdir/run.log" 2>&1
     )
     status=$?
 
     if [ "$status" -eq 0 ] && [ -x "$install_dir/$binary_name" ]; then
-        pass "$file via $shell: installed $binary_name to install dir"
+        pass "$file via $shell (stdin): installed $binary_name to install dir"
     else
-        fail "$file via $shell: did not install $binary_name (exit $status); log: $(tail -n 20 "$workdir/run.log" | tr '\n' ' ')"
+        fail "$file via $shell (stdin): did not install $binary_name (exit $status); log: $(tail -n 20 "$workdir/run.log" | tr '\n' ' ')"
     fi
 
     rm -rf "$workdir"
 }
 
+truncation_offsets() {
+    local file="$1"
+    local total_bytes main_def_offset main_call_offset offsets pct inside_main
+
+    total_bytes=$(wc -c < "$file")
+    main_def_offset="$(grep -abo '^main() {' "$file" | head -n1 | cut -d: -f1 || true)"
+    main_call_offset="$(grep -abo 'main "\$@"' "$file" | tail -n1 | cut -d: -f1 || true)"
+
+    offsets="1"
+    for pct in 10 25 40 60 75 90 95; do
+        offsets="$offsets $(((total_bytes * pct) / 100))"
+    done
+
+    if [ -n "$main_def_offset" ] && [ -n "$main_call_offset" ] && [ "$main_call_offset" -gt "$main_def_offset" ]; then
+        inside_main=$((main_def_offset + ((main_call_offset - main_def_offset) / 2)))
+        offsets="$offsets $inside_main"
+    fi
+    if [ -n "$main_call_offset" ] && [ "$main_call_offset" -gt 0 ]; then
+        offsets="$offsets $((main_call_offset - 1))"
+    fi
+
+    printf '%s\n' "$offsets"
+}
+
 run_truncation_checks() {
-    shell="$1"
-    file="$2"
-    binary_name="$3"
-    port="$4"
+    local shell="$1"
+    local file="$2"
+    local binary_name="$3"
+    local port="$4"
+    local server_workdir="$5"
+    local total_bytes off workdir home_dir install_dir truncated downloads_before downloads_after
 
     if ! command -v "$shell" >/dev/null 2>&1; then
         skip "$file truncation via $shell: $shell not installed on this runner"
         return
     fi
 
-    total_lines=$(wc -l < "$file")
-    for pct in 10 40 70 95; do
-        cut_line=$(( (total_lines * pct) / 100 ))
-        [ "$cut_line" -lt 1 ] && cut_line=1
+    total_bytes=$(wc -c < "$file")
+
+    for off in $(truncation_offsets "$file"); do
+        [ "$off" -lt 1 ] && off=1
+        [ "$off" -gt "$total_bytes" ] && off="$total_bytes"
 
         workdir=$(mktemp -d)
         home_dir="$workdir/home"
         install_dir="$workdir/home/.local/bin"
         mkdir -p "$home_dir"
         truncated="$workdir/truncated.sh"
-        head -n "$cut_line" "$file" > "$truncated"
+        head -c "$off" "$file" > "$truncated"
+
+        downloads_before=$(wc -l < "$server_workdir/downloads.log" 2>/dev/null || echo 0)
 
         (
             HOME="$home_dir"
@@ -218,13 +285,15 @@ run_truncation_checks() {
             export MECHA10_INSTALL_DIR
             MECHA10_NO_SERVICE=1
             export MECHA10_NO_SERVICE
-            "$shell" "$truncated" >"$workdir/run.log" 2>&1
+            "$shell" < "$truncated" >"$workdir/run.log" 2>&1
         )
 
-        if [ -x "$install_dir/$binary_name" ]; then
-            fail "$file truncated at line $cut_line/$total_lines via $shell: binary was still installed"
+        downloads_after=$(wc -l < "$server_workdir/downloads.log" 2>/dev/null || echo 0)
+
+        if [ -x "$install_dir/$binary_name" ] || [ "$downloads_after" -gt "$downloads_before" ]; then
+            fail "$file truncated at byte $off/$total_bytes via $shell: downloaded or installed something it should not have"
         else
-            pass "$file truncated at line $cut_line/$total_lines via $shell: nothing installed"
+            pass "$file truncated at byte $off/$total_bytes via $shell: nothing downloaded or installed"
         fi
 
         rm -rf "$workdir"
@@ -233,7 +302,7 @@ run_truncation_checks() {
 
 main() {
     repo_root="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
-    cd "$repo_root" || { fail "could not cd to repo root"; echo "RESULT: $PASS passed, $FAIL failed"; exit 1; }
+    cd "$repo_root" || { fail "could not cd to repo root"; echo "RESULT: $PASS passed, $FAIL failed, $SKIPPED could not check"; exit 1; }
 
     if [ "$#" -gt 0 ]; then
         files="$*"
@@ -254,19 +323,18 @@ main() {
                 *) binary_name="mecha10" ;;
             esac
 
-            port=$(( (RANDOM % 5000) + 20000 ))
             workdir=$(mktemp -d)
-            server_pid=$(start_fake_api "$port" "$workdir" "$binary_name")
+            server_pid=$(start_fake_api "$workdir" "$binary_name")
 
-            if wait_for_port "$port"; then
+            if port=$(wait_for_fake_api_port "$workdir"); then
                 for shell in sh dash bash; do
                     run_install "$shell" "$file" "$binary_name" "$port"
                 done
                 for shell in sh dash bash; do
-                    run_truncation_checks "$shell" "$file" "$binary_name" "$port"
+                    run_truncation_checks "$shell" "$file" "$binary_name" "$port" "$workdir"
                 done
             else
-                fail "$file: fake API server on port $port did not come up"
+                fail "$file: fake API server did not come up"
             fi
 
             kill "$server_pid" >/dev/null 2>&1 || true
@@ -274,8 +342,8 @@ main() {
         done
     fi
 
-    echo "RESULT: $PASS passed, $FAIL failed"
-    [ "$FAIL" -eq 0 ]
+    echo "RESULT: $PASS passed, $FAIL failed, $SKIPPED could not check"
+    [ "$FAIL" -eq 0 ] && [ "$SKIPPED" -eq 0 ]
 }
 
 main "$@"
