@@ -94,6 +94,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/ci/check-installers.sh
 
+      - name: Check installers gate against broken fixtures
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/test-check-installers.sh
+
       - name: Test publish-installers.sh against a fake API
         if: ${{ !cancelled() }}
         run: bash scripts/ci/test-publish-installers.sh
