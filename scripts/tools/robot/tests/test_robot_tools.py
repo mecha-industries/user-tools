@@ -1,5 +1,4 @@
 import importlib.util
-import inspect
 import os
 import sys
 import tempfile
@@ -167,7 +166,7 @@ class FakeServoChannel:
 class TestMainNeverLeavesAChannelPoweredOnInterrupt(unittest.TestCase):
     ARGV = ["servo_test.py", "--channels", "0:0", "0:1", "--duration", "0.001", "--tick", "1", "--settle", "0"]
 
-    def _run_once(self, main_code, start_code, final_cleanup_lineno, n):
+    def _run_once(self, main_code, start_code, stop_all_code, final_cleanup_lineno, n):
         created = []
 
         def fake_channel_ctor(chip, channel):
@@ -178,12 +177,20 @@ class TestMainNeverLeavesAChannelPoweredOnInterrupt(unittest.TestCase):
         seen = [0]
         fired = [False]
         cutoff = [None]
+        detected_lineno = [None]
 
         def tracer(frame, event, arg):
+            if event == "call" and frame.f_code is stop_all_code and detected_lineno[0] is None:
+                detected_lineno[0] = frame.f_back.f_lineno
             if frame.f_code is main_code or frame.f_code is start_code:
                 frame.f_trace_opcodes = True
                 if event == "opcode" and not fired[0]:
-                    if frame.f_code is main_code and frame.f_lineno == final_cleanup_lineno and cutoff[0] is None:
+                    if (
+                        frame.f_code is main_code
+                        and final_cleanup_lineno is not None
+                        and frame.f_lineno == final_cleanup_lineno
+                        and cutoff[0] is None
+                    ):
                         cutoff[0] = seen[0]
                     seen[0] += 1
                     if n is not None and seen[0] == n + 1:
@@ -205,26 +212,22 @@ class TestMainNeverLeavesAChannelPoweredOnInterrupt(unittest.TestCase):
             finally:
                 sys.settrace(None)
 
-        return fired[0], created, cutoff[0]
+        return fired[0], created, cutoff[0], detected_lineno[0]
 
     def test_interrupt_at_every_instruction_from_first_start_until_final_cleanup_begins(self):
         main_code = servo_test.main.__code__
         start_code = servo_test.start_channels.__code__
+        stop_all_code = servo_test.stop_all.__code__
 
-        source_lines, start_lineno = inspect.getsourcelines(servo_test.main)
-        final_cleanup_lineno = None
-        for offset, line in enumerate(source_lines):
-            if "stop_all(channels)" in line:
-                final_cleanup_lineno = start_lineno + offset
-                break
-        self.assertIsNotNone(final_cleanup_lineno, "could not locate main()'s final stop_all(channels) line")
+        _, _, _, final_cleanup_lineno = self._run_once(main_code, start_code, stop_all_code, None, None)
+        self.assertIsNotNone(final_cleanup_lineno, "main() never called stop_all on the happy path")
 
-        _, _, cutoff = self._run_once(main_code, start_code, final_cleanup_lineno, None)
+        _, _, cutoff, _ = self._run_once(main_code, start_code, stop_all_code, final_cleanup_lineno, None)
         self.assertIsNotNone(cutoff, "the happy path never reached the final stop_all line")
 
         bad = 0
         for n in range(cutoff):
-            fired, created, _ = self._run_once(main_code, start_code, final_cleanup_lineno, n)
+            fired, created, _, _ = self._run_once(main_code, start_code, stop_all_code, final_cleanup_lineno, n)
             self.assertTrue(fired, f"interrupt point {n} was never reached")
             if any(ch.on for ch in created):
                 bad += 1
