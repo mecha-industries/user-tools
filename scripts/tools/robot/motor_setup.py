@@ -16,11 +16,20 @@ differ by board/kernel - it always drives an explicit idle level itself
 before, between and after every pulse, and again as the very last thing it
 does on every exit path.
 
+A stop signal (SIGINT/SIGTERM/SIGHUP) is handled within a short, bounded
+window: the three signals are only ever blocked around the brief moment a
+gpioset child is spawned and recorded, so a motor can stay driven for at most
+that window (well under 100ms) before shutdown begins. Once shutdown starts,
+the three stop signals are blocked for its duration so a second signal cannot
+interrupt it; the first signal received decides the process exit code
+(130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP).
+
 Usage:
   motor_setup.py --board viam
   motor_setup.py --board l298n
   motor_setup.py --gpio-chip gpiochip4 --port-a-in1 17 --port-a-in2 27 \\
       --port-a-enable 18 --port-b-in1 22 --port-b-in2 23 --port-b-enable 12
+  motor_setup.py --board l298n --hold-high 5,6
 """
 
 import argparse
@@ -36,6 +45,8 @@ PULSE_SECONDS = 0.4
 SETTLE_SECONDS = 0.2
 SETTER_START_WAIT = 0.15
 SETTER_STOP_TIMEOUT = 2.0
+
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 BOARD_PRESETS = {
     "viam": {
@@ -55,6 +66,14 @@ class MotorSetupError(Exception):
     pass
 
 
+def _safe_print(stream, message):
+    try:
+        stream.write(message + "\n")
+        stream.flush()
+    except Exception:
+        pass
+
+
 class GpioSetter:
     def __init__(self, chip, major_version):
         self.chip = chip
@@ -68,12 +87,22 @@ class GpioSetter:
             cmd = ["gpioset", "-c", self.chip] + args
         else:
             cmd = ["gpioset", "--mode=signal", self.chip] + args
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+
+        def _unblock_signals_in_child():
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                preexec_fn=_unblock_signals_in_child,
+            )
+            self.proc = proc
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         time.sleep(SETTER_START_WAIT)
         if self.proc.poll() is not None:
             rc = self.proc.returncode
@@ -160,21 +189,39 @@ def detect_libgpiod_major():
     return int(match.group(1))
 
 
-def detect_chip(preferred_chip):
+def discover_chips():
     try:
         out = subprocess.run(["gpiodetect"], capture_output=True, text=True, timeout=5)
     except OSError as e:
         raise MotorSetupError(f"failed to run gpiodetect: {e}")
-    lines = [line for line in out.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise MotorSetupError("no GPIO chip found - is this a Raspberry Pi / SBC with GPIO?")
-    names = [line.split(":")[0].strip() for line in lines]
-    if preferred_chip in names:
-        return preferred_chip
-    for line, name in zip(lines, names):
-        if "pinctrl" in line:
+    discovered = []
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, _, rest = line.partition(" ")
+        discovered.append((name.strip(), rest.strip()))
+    return discovered
+
+
+def resolve_gpio_chip_name(configured, discovered):
+    if any(name == configured for name, _ in discovered):
+        return configured
+    for name, label in discovered:
+        if "pinctrl" in label:
             return name
-    return names[0]
+    available = ", ".join(f"{name} ({label})" for name, label in discovered) if discovered else "none"
+    raise MotorSetupError(
+        f"no GPIO chip named '{configured}' and no chip with a 'pinctrl' label was found. "
+        f"Chips present on this system: {available}"
+    )
+
+
+def detect_chip(preferred_chip):
+    discovered = discover_chips()
+    if not discovered:
+        raise MotorSetupError("no GPIO chip found - is this a Raspberry Pi / SBC with GPIO?")
+    return resolve_gpio_chip_name(preferred_chip, discovered)
 
 
 def probe_chip_access(chip, major_version, probe_pin):
@@ -192,7 +239,7 @@ def probe_chip_access(chip, major_version, probe_pin):
     lower = err.lower()
     if "permission" in lower:
         raise MotorSetupError(
-            f"permission denied accessing {chip}: {err}. "
+            f"permission denied accessing {chip} pin {probe_pin}: {err}. "
             "Add your user to the gpio group and re-login: sudo usermod -aG gpio $USER"
         )
     if "busy" in lower or "in use" in lower:
@@ -216,31 +263,35 @@ def _enter_shutdown_once():
 
 
 class MotorRig:
-    def __init__(self, chip, major_version, port_a, port_b):
+    def __init__(self, chip, major_version, port_a, port_b, hold_high_pins=()):
         self.chip = chip
         self.setter = GpioSetter(chip, major_version)
         self.port_a = port_a
         self.port_b = port_b
+        self.hold_high_pins = tuple(hold_high_pins)
         self._install_handlers()
         atexit.register(self.shutdown)
 
-    def _all_pins(self):
-        pins = set()
-        for port in (self.port_a, self.port_b):
-            pins.add(port["in1"])
-            pins.add(port["in2"])
-            if port["enable"] is not None:
-                pins.add(port["enable"])
-        return pins
-
-    def _idle_levels(self):
+    def _motor_idle_levels(self):
         levels = {}
         for port in (self.port_a, self.port_b):
             idle = 1 if port["active_low"] else 0
             levels[port["in1"]] = idle
             levels[port["in2"]] = idle
             if port["enable"] is not None:
-                levels[port["enable"]] = idle
+                levels[port["enable"]] = 0
+        return levels
+
+    def _idle_levels(self):
+        levels = self._motor_idle_levels()
+        for pin in self.hold_high_pins:
+            levels[pin] = 1
+        return levels
+
+    def _safe_exit_levels(self):
+        levels = self._motor_idle_levels()
+        for pin in self.hold_high_pins:
+            levels[pin] = 0
         return levels
 
     def go_idle(self):
@@ -253,7 +304,7 @@ class MotorRig:
         levels[port["in1"]] = active
         levels[port["in2"]] = idle
         if port["enable"] is not None:
-            levels[port["enable"]] = active
+            levels[port["enable"]] = 1
         self.go_idle()
         time.sleep(SETTLE_SECONDS)
         self.setter.set_levels(levels)
@@ -263,21 +314,37 @@ class MotorRig:
 
     def shutdown(self):
         if not _enter_shutdown_once():
-            return
+            return False
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         try:
-            self.setter.set_levels(self._idle_levels())
-        except MotorSetupError:
-            pass
-        except Exception:
-            pass
-        self.setter.stop()
+            idle_ok = False
+            last_error = None
+            for _attempt in range(2):
+                try:
+                    self.setter.set_levels(self._safe_exit_levels())
+                    idle_ok = True
+                    break
+                except Exception as e:
+                    last_error = e
+            if not idle_ok:
+                _safe_print(
+                    sys.stderr,
+                    "CRITICAL: failed to set idle GPIO levels after retrying "
+                    f"({last_error}). Motors may still be driven - cut power to the "
+                    "motor driver board now.",
+                )
+            self.setter.stop()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        return True
 
     def _install_handlers(self):
         def handler(signum, frame):
-            self.shutdown()
-            os._exit(128 + signum)
+            owns_shutdown = self.shutdown()
+            if owns_shutdown:
+                os._exit(128 + signum)
 
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sig in STOP_SIGNALS:
             signal.signal(sig, handler)
 
 
@@ -319,6 +386,8 @@ def run_one_port(rig, port, label):
         print("  - this motor's driver channel isn't powered")
         print("  - the wiring between the driver board and this motor is open/disconnected")
         print("  - wrong GPIO chip or pin numbers for this board")
+        print("  - a pin this board needs held HIGH (e.g. a driver init/standby pin) was not")
+        print("    passed via --hold-high")
         return None
     direction = ask_choice(f"Did the {wheel} wheel spin forward or backward?", ["forward", "backward"])
     return wheel, direction
@@ -356,6 +425,21 @@ def print_config(config):
     print("pwm_frequency_hz/max_duty_cycle/init_high_pins if the defaults don't fit.")
 
 
+def _parse_hold_high(value):
+    if not value:
+        return []
+    pins = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            pins.append(int(part))
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid pin number in --hold-high: {part!r}")
+    return pins
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(
         description=__doc__,
@@ -373,6 +457,13 @@ def parse_args(argv):
     p.add_argument("--port-b-enable", type=int, help="custom port B enable pin")
     p.add_argument("--port-b-active-low", dest="port_b_active_low", action="store_true", default=None)
     p.add_argument("--port-b-active-high", dest="port_b_active_low", action="store_false")
+    p.add_argument(
+        "--hold-high",
+        type=_parse_hold_high,
+        default=[],
+        help="comma-separated GPIO pins to hold HIGH for the whole run (e.g. a driver "
+        "init/standby pin some boards need held high) - returned to a safe LOW state on exit",
+    )
     return p.parse_args(argv)
 
 
@@ -386,6 +477,9 @@ def resolve_wiring(args):
         chip = args.gpio_chip or "gpiochip0"
         port_a = {"in1": None, "in2": None, "enable": None, "active_low": False}
         port_b = {"in1": None, "in2": None, "enable": None, "active_low": False}
+
+    if chip.startswith("/dev/"):
+        chip = chip[len("/dev/") :]
 
     if args.port_a_in1 is not None:
         port_a["in1"] = args.port_a_in1
@@ -413,24 +507,55 @@ def resolve_wiring(args):
     return chip, port_a, port_b
 
 
+def _all_configured_pins(port_a, port_b, hold_high_pins):
+    pins = [port_a["in1"], port_a["in2"], port_b["in1"], port_b["in2"]]
+    if port_a["enable"] is not None:
+        pins.append(port_a["enable"])
+    if port_b["enable"] is not None:
+        pins.append(port_b["enable"])
+    pins.extend(hold_high_pins)
+    return pins
+
+
+def validate_pins(port_a, port_b, hold_high_pins):
+    pins = _all_configured_pins(port_a, port_b, hold_high_pins)
+    negative = sorted({pin for pin in pins if pin < 0})
+    if negative:
+        raise MotorSetupError(f"invalid pin number(s) {negative}: pins must not be negative")
+    seen = set()
+    duplicates = set()
+    for pin in pins:
+        if pin in seen:
+            duplicates.add(pin)
+        seen.add(pin)
+    if duplicates:
+        raise MotorSetupError(
+            f"duplicate pin(s) {sorted(duplicates)} are assigned to more than one role - "
+            "every pin (in1/in2/enable/hold-high, port A and port B) must be distinct"
+        )
+    return sorted(seen)
+
+
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
     try:
         require_linux()
         chip_requested, port_a, port_b = resolve_wiring(args)
+        all_pins = validate_pins(port_a, port_b, args.hold_high)
         require_interactive()
         require_gpiod_tools()
 
         major_version = detect_libgpiod_major()
         chip = detect_chip(chip_requested)
-        probe_pin = port_a["in1"]
-        probe_chip_access(chip, major_version, probe_pin)
+        for pin in all_pins:
+            probe_chip_access(chip, major_version, pin)
 
         confirm_wheels_lifted()
 
-        rig = MotorRig(chip, major_version, port_a, port_b)
+        rig = MotorRig(chip, major_version, port_a, port_b, hold_high_pins=args.hold_high)
         try:
+            rig.go_idle()
             result_a = run_one_port(rig, port_a, "port A")
             result_b = run_one_port(rig, port_b, "port B")
         finally:

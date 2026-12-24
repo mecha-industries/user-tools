@@ -1,3 +1,5 @@
 .mcp*
 .idea/
 .env
+__pycache__/
+*.pyc
