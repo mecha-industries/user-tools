@@ -8,7 +8,7 @@ unexported before this runs.
 """
 
 import argparse
-import itertools
+import sys
 import time
 from pathlib import Path
 
@@ -16,34 +16,68 @@ MID_US = 1500
 PERIOD_NS = 20_000_000
 
 
+class PwmError(Exception):
+    pass
+
+
 class PwmChannel:
     def __init__(self, chip: int, channel: int):
+        self.chip = chip
+        self.channel = channel
         self.chip_path = Path(f"/sys/class/pwm/pwmchip{chip}")
         self.channel_path = self.chip_path / f"pwm{channel}"
-        self.channel = channel
+        self.started = False
 
     def start(self):
-        if not self.channel_path.exists():
-            (self.chip_path / "export").write_text(str(self.channel))
-            for _ in range(50):
-                if self.channel_path.exists():
-                    break
-                time.sleep(0.01)
-        (self.channel_path / "period").write_text(str(PERIOD_NS))
-        (self.channel_path / "duty_cycle").write_text("0")
-        (self.channel_path / "enable").write_text("1")
+        if not self.chip_path.exists():
+            existing = sorted(p.name for p in Path("/sys/class/pwm").glob("pwmchip*")) if Path("/sys/class/pwm").exists() else []
+            available = ", ".join(existing) if existing else "none"
+            raise PwmError(
+                f"pwmchip{self.chip} not found (available: {available}). "
+                "Enable the overlay with dtoverlay=pwm-2chan in /boot/firmware/config.txt, then reboot."
+            )
+        try:
+            if not self.channel_path.exists():
+                (self.chip_path / "export").write_text(str(self.channel))
+                for _ in range(50):
+                    if self.channel_path.exists():
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} did not appear after export")
+            (self.channel_path / "period").write_text(str(PERIOD_NS))
+            (self.channel_path / "duty_cycle").write_text("0")
+            (self.channel_path / "enable").write_text("1")
+            self.started = True
+        except PermissionError:
+            raise PwmError(
+                f"permission denied accessing pwmchip{self.chip}/pwm{self.channel}. "
+                "Add your user to the gpio group and re-login: sudo usermod -aG gpio $USER"
+            )
+        except OSError as e:
+            if e.errno == 16:
+                raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} is busy - another process already has it exported")
+            raise PwmError(f"failed to start pwmchip{self.chip}/pwm{self.channel}: {e}")
 
     def set_pulse_us(self, pulse_us: int):
         (self.channel_path / "duty_cycle").write_text(str(pulse_us * 1000))
 
     def stop(self):
+        if not self.started:
+            return
         try:
             (self.channel_path / "enable").write_text("0")
+        except OSError:
+            pass
         finally:
-            (self.chip_path / "unexport").write_text(str(self.channel))
+            try:
+                (self.chip_path / "unexport").write_text(str(self.channel))
+            except OSError:
+                pass
+            self.started = False
 
 
-def parse_channel(spec: str) -> tuple[int, int]:
+def parse_channel(spec: str):
     chip, channel = spec.split(":")
     return int(chip), int(channel)
 
@@ -65,9 +99,21 @@ def main():
     p.add_argument("--settle", type=float, default=0.3)
     args = p.parse_args()
 
+    if not sys.platform.startswith("linux"):
+        print("error: servo_test.py only works on Linux (needs /sys/class/pwm) - run it on the robot's Pi", file=sys.stderr)
+        sys.exit(1)
+
     channels = [PwmChannel(chip, channel) for chip, channel in args.channels]
-    for ch in channels:
-        ch.start()
+    started = []
+    try:
+        for ch in channels:
+            ch.start()
+            started.append(ch)
+    except PwmError as e:
+        print(f"error: {e}", file=sys.stderr)
+        for ch in started:
+            ch.stop()
+        sys.exit(1)
 
     def move(us):
         for ch in channels:
@@ -80,12 +126,14 @@ def main():
         print(f"channels {args.channels} -> {MID_US}us")
         move(MID_US)
         time.sleep(args.settle)
-        for start, end in itertools.pairwise(targets):
+        for start, end in zip(targets, targets[1:]):
             print(f"channels {args.channels} -> {end}us")
             for i in range(1, ticks + 1):
                 move(round(start + (end - start) * i / ticks))
                 time.sleep(segment / ticks)
         time.sleep(args.settle)
+    except KeyboardInterrupt:
+        print()
     finally:
         for ch in channels:
             ch.stop()

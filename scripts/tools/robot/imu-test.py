@@ -2,8 +2,8 @@
 """IMU diagnostic test, reading live data from an MPU6050 over I2C - mirrors mecha10-nodes'
 own `imu` crate's real hardware controller defaults exactly (bus `/dev/i2c-1`, address `0x68`,
 gyro scale +/-250 deg/s, accel scale +/-2g), so this is the real hardware path, not an
-approximation. Requires the `smbus2` package (`pip install smbus2` or the `python3-smbus2`/
-`python3-smbus` apt package) and I2C enabled on the Pi (`dtparam=i2c_arm=on` in
+approximation. Talks to /dev/i2c-N directly via the I2C_SLAVE ioctl - no smbus2/smbus
+dependency, standard library only. Requires I2C enabled on the Pi (`dtparam=i2c_arm=on` in
 /boot/firmware/config.txt, or run `first-boot.sh`). If detection is uncertain, run
 `i2c-test.sh` first to confirm the device is seen and on the expected bus/address.
 
@@ -14,8 +14,12 @@ Usage:
 """
 
 import argparse
+import fcntl
+import os
 import sys
 import time
+
+I2C_SLAVE = 0x0703
 
 PWR_MGMT_1 = 0x6B
 WHO_AM_I = 0x75
@@ -24,6 +28,33 @@ EXPECTED_WHO_AM_I = 0x68
 
 ACCEL_SCALE = 16384.0
 GYRO_SCALE = 131.0
+
+
+class I2CBus:
+    def __init__(self, bus: int):
+        self.bus = bus
+        self.path = f"/dev/i2c-{bus}"
+        self.fd = os.open(self.path, os.O_RDWR)
+
+    def _set_address(self, address: int):
+        fcntl.ioctl(self.fd, I2C_SLAVE, address)
+
+    def write_byte_data(self, address: int, register: int, value: int):
+        self._set_address(address)
+        os.write(self.fd, bytes([register, value]))
+
+    def read_byte_data(self, address: int, register: int) -> int:
+        self._set_address(address)
+        os.write(self.fd, bytes([register]))
+        return os.read(self.fd, 1)[0]
+
+    def read_block_data(self, address: int, register: int, length: int) -> bytes:
+        self._set_address(address)
+        os.write(self.fd, bytes([register]))
+        return os.read(self.fd, length)
+
+    def close(self):
+        os.close(self.fd)
 
 
 def to_signed16(high: int, low: int) -> int:
@@ -43,24 +74,24 @@ def main():
     p.add_argument("--duration", type=float, default=5, help="seconds to run, 0 = until Ctrl+C (default: 5)")
     args = p.parse_args()
 
-    try:
-        from smbus2 import SMBus
-    except ImportError:
-        print(
-            "error: the 'smbus2' package is required but not installed.\n"
-            "Install it with: pip install smbus2\n"
-            "or on Debian/Raspberry Pi OS: sudo apt install python3-smbus2 (or python3-smbus)",
-            file=sys.stderr,
-        )
+    if not sys.platform.startswith("linux"):
+        print("error: imu-test.py only works on Linux (needs /dev/i2c-N) - run it on the robot's Pi", file=sys.stderr)
         sys.exit(1)
 
     try:
-        bus = SMBus(args.bus)
+        bus = I2CBus(args.bus)
     except FileNotFoundError:
         print(
             f"error: I2C bus {args.bus} (/dev/i2c-{args.bus}) not found.\n"
             "Check that I2C is enabled (dtparam=i2c_arm=on) and the bus number is correct.\n"
             "Run i2c-test.sh first to confirm detection and the correct bus/address.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except PermissionError:
+        print(
+            f"error: permission denied opening /dev/i2c-{args.bus}.\n"
+            "Add your user to the i2c group and re-login: sudo usermod -aG i2c $USER",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -91,7 +122,7 @@ def main():
 
         while end_time is None or time.monotonic() < end_time:
             try:
-                data = bus.read_i2c_block_data(args.address, ACCEL_XOUT_H, 14)
+                data = bus.read_block_data(args.address, ACCEL_XOUT_H, 14)
             except OSError:
                 print(
                     f"error: no device acknowledged at address {hex(args.address)} on bus {args.bus} - "
