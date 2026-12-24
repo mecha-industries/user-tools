@@ -31,7 +31,7 @@ jobs:
         run: |
           set -e
           status=0
-          for f in scripts/*.sh; do
+          while IFS= read -r f; do
             shebang="$(head -1 "$f")"
             case "$shebang" in
               '#!/bin/sh'|'#!/usr/bin/env sh')
@@ -47,7 +47,7 @@ jobs:
                 status=1
                 ;;
             esac
-          done
+          done < <(git ls-files '*.sh')
           exit "$status"
 
       - name: Install shellcheck
@@ -67,7 +67,19 @@ jobs:
         run: |
           set -e
           shellcheck --version
-          shellcheck -x scripts/*.sh
+          git ls-files '*.sh' | xargs shellcheck -x
+
+      - name: Check Python syntax
+        if: ${{ !cancelled() }}
+        run: |
+          set -e
+          git ls-files '*.py' | xargs -r python3 -m py_compile
+
+      - name: Run Python unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          set -e
+          python3 -m unittest discover -s scripts/tools/robot/tests -p 'test_*.py' -v
 
       - name: Fail on actionlint findings
         if: ${{ !cancelled() && steps.scan.outputs.outcome == 'failure' }}

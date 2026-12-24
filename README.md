@@ -10,10 +10,14 @@ Public distribution repository for Mecha10 CLI and Launcher binaries.
 |--------|---------------|---------|
 | `scripts/install.sh` | Installs the Mecha10 CLI (served via the curl one-liner) | [CLI Installation](#cli-installation) |
 | `scripts/install-launcher.sh` | Installs the Mecha10 Launcher on a robot | [Launcher Installation](#launcher-installation-linux) |
-| `scripts/tools/robot/gpio-test.sh` | Cycles GPIO motor-control pins for wiring/driver-board debugging | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
+| `scripts/tools/robot/robot_info.py` | Read-only system/hardware report (never drives hardware) | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
+| `scripts/tools/robot/find_port.py` | Finds which USB serial port a device is on by unplug/diff | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
+| `scripts/tools/robot/find_cameras.py` | Lists cameras and saves a test image from each | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
 | `scripts/tools/robot/i2c-test.sh` | Scans an I2C bus and reports detected devices, with hints for known mecha10 sensors | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
-| `scripts/tools/robot/servo_test.py` | Sweeps a servo through min/mid/max pulse widths over hardware PWM | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
 | `scripts/tools/robot/imu-test.py` | Reads live accelerometer/gyro/temperature data from an MPU6050 IMU over I2C | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
+| `scripts/tools/robot/gpio-test.sh` | Cycles GPIO motor-control pins for wiring/driver-board debugging | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
+| `scripts/tools/robot/servo_test.py` | Sweeps a servo through min/mid/max pulse widths over hardware PWM | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
+| `scripts/tools/robot/servo_calibrate.py` | Interactively finds safe min/max/centre pulse widths for a servo | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
 | `scripts/tools/robot/wifi-update.sh` | Updates a robot's wifi, live over SSH or via a first-boot bootfs job | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
 | `scripts/tools/robot/camera-test.sh` | Captures a test image from the Pi's CSI camera or a USB webcam | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
 | `scripts/tools/robot/first-boot.sh` | Full first-time provisioning of a fresh Raspberry Pi OS install for a robot | [Robot Setup & Diagnostic Tools](#robot-setup--diagnostic-tools) |
@@ -170,21 +174,89 @@ mecha10 remote up
 are run directly on, or against, the robot's Raspberry Pi — they're unrelated to the CLI/
 launcher binary distribution pipeline covered above.
 
-- `gpio-test.sh` — exercises GPIO pins used for motor control (individually and in common
-  motor-driver combos), for debugging wiring and driver boards.
+**New robot? Run these in order:**
+
+1. `robot_info.py` — read-only report of what's there and what's missing
+2. `find_port.py` — identify which serial port a USB device landed on
+3. `find_cameras.py` — list cameras and confirm each one captures
+4. `i2c-test.sh` — confirm an I2C sensor is detected before testing it
+5. `imu-test.py` — confirm live IMU data
+6. `gpio-test.sh` — confirm motor driver wiring
+7. `servo_test.py` — confirm a servo sweeps
+8. `servo_calibrate.py` — find that servo's real min/max/centre pulse widths
+
+- `robot_info.py` — read-only system/hardware report. Never drives any hardware.
 
   ```bash
-  # Run as-is — it takes no arguments
-  ./scripts/tools/robot/gpio-test.sh
+  ./scripts/tools/robot/robot_info.py
+
+  # Machine-readable, for pasting into a bug report
+  ./scripts/tools/robot/robot_info.py --json
+  ```
+
+  Reports OS/arch/Python/kernel, Pi model, CPU temperature/throttle state, free disk/memory,
+  which of I2C/SPI/PWM/GPIO device nodes exist and are accessible to the current user, group
+  membership (`gpio`/`i2c`/`dialout`/`video`), USB serial ports, camera count, which external
+  tools the other scripts here need, and whether `mecha10`/`mecha10-launcher` are installed.
+  Each problem line states its fix. Never prints wifi SSIDs, IPs, hostnames, serial numbers or
+  usernames.
+
+- `find_port.py` — finds which USB serial port a device just landed on.
+
+  ```bash
+  ./scripts/tools/robot/find_port.py
+
+  # Only list currently attached ports
+  ./scripts/tools/robot/find_port.py --list
+  ```
+
+  Lists current ports, asks you to unplug the device, diffs the list, and reports which port
+  vanished. On Linux it also prints the USB vendor:product ID, product name, and the stable
+  `/dev/serial/by-id/...` path (recommended for your mecha10 config, since `ttyUSB0`-style names
+  can shift between boots) and warns if the port can't be opened, naming the group (`dialout`)
+  that owns it. On macOS it lists `/dev/cu.*`, excluding Bluetooth/debug ports.
+
+- `find_cameras.py` — lists every camera and saves a test image from each.
+
+  ```bash
+  ./scripts/tools/robot/find_cameras.py
+
+  # Only list, don't capture
+  ./scripts/tools/robot/find_cameras.py --list
+
+  # Custom output directory (default: ./captured_images)
+  ./scripts/tools/robot/find_cameras.py --out /tmp/cam-test
+  ```
+
+  Enumerates USB cameras (via `/sys/class/video4linux`, preferring the stable
+  `/dev/v4l/by-id` path), Pi CSI cameras (`rpicam-hello --list-cameras`), and on macOS,
+  cameras via `ffmpeg`'s `avfoundation` input. Capture uses `ffmpeg`/`rpicam-still` — if
+  either is missing, cameras are still listed and the install command is printed. One failing
+  camera does not stop the others; a pass/fail summary prints at the end.
+
+- `gpio-test.sh` — exercises GPIO pins used for motor control, for debugging wiring and driver
+  boards. Drives real motors — lift the wheels off the ground first.
+
+  ```bash
+  # Test only the pins a known board uses
+  ./scripts/tools/robot/gpio-test.sh --board viam
+  ./scripts/tools/robot/gpio-test.sh --board l298n
+
+  # Test an explicit set of pins, or every candidate pin
+  ./scripts/tools/robot/gpio-test.sh --pins 17,27
+  ./scripts/tools/robot/gpio-test.sh --all
+
+  # Skip the safety confirmation prompt
+  ./scripts/tools/robot/gpio-test.sh --board viam --yes
   ```
 
   Needs real GPIO hardware access (`gpiodetect`/`gpioget`/`gpioset` against the robot's GPIO
   chip) — run as a user with access to `/dev/gpiochip*`, typically via `sudo` or `gpio`-group
-  membership. It auto-detects the right chip (`gpiochip0` on a Pi 4, `gpiochip4` on a Pi 5),
-  then cycles through: all pins HIGH, all pins LOW, each pin individually toggled HIGH/LOW
-  against the opposite baseline, named combos for boards it already knows about (Viam Rover 2,
-  active-low; L298N, active-high), and a few adjacent-pin pairs — printing each test label to
-  the console before/after it runs, 2 seconds per step.
+  membership. Works with both libgpiod v1 (Bookworm's default, 1.6.x) and v2, auto-detecting
+  the CLI syntax difference, and picks the right chip by label (`pinctrl-bcm2711` on a Pi 4,
+  `pinctrl-rp1` on a Pi 5 — including newer kernels that expose it as `gpiochip0`) rather than a
+  hardcoded chip number. Resets to the test's own idle level (HIGH for an active-low board like
+  Viam, not always 0), and only ever stops the `gpioset` process it started itself.
 
 - `i2c-test.sh` — scans an I2C bus and reports what's detected, with hints for a few
   addresses mecha10 robots actually use.
@@ -224,6 +296,19 @@ launcher binary distribution pipeline covered above.
   `/boot/firmware/config.txt` on a Pi) and each `pwm<M>` channel to be unexported before
   running.
 
+- `servo_calibrate.py` — interactively finds a servo's real safe min/max/centre pulse widths on
+  one hardware-PWM channel.
+
+  ```bash
+  ./scripts/tools/robot/servo_calibrate.py --chip 0 --channel 0
+  ```
+
+  Starts at 1500us (centre), then `+`/`-` step (`--step`, default 50us) or `s N` to jump to an
+  exact pulse width; refuses to leave the 500-2500us safe range. Always disables the PWM channel
+  on exit, including Ctrl+C. Prints a JSON snippet with `min_us`/`max_us` — the fields
+  mecha10's servo node `gpio`/`pwm` controller config actually uses — and the centre pulse width
+  separately, since the servo node config has no `centre` field.
+
 - `imu-test.py` — reads live accelerometer/gyro/temperature data from an MPU6050 IMU over I2C.
 
   ```bash
@@ -238,9 +323,9 @@ launcher binary distribution pipeline covered above.
   or decimal), `--rate` samples per second to print (default `10`), `--duration` in seconds,
   `0` meaning run until Ctrl+C (default `5`). Mirrors mecha10-nodes' real `imu` crate hardware
   defaults (bus `/dev/i2c-1`, address `0x68`, +/-250 deg/s gyro scale, +/-2g accel scale).
-  Requires the `smbus2` package (`pip install smbus2` or the `python3-smbus2`/`python3-smbus`
-  apt package). If the device isn't detected, run `i2c-test.sh` first to confirm detection and
-  the correct bus/address.
+  Talks to `/dev/i2c-N` directly via the `I2C_SLAVE` ioctl — standard library only, no
+  `smbus2`/`smbus` dependency. If the device isn't detected, run `i2c-test.sh` first to confirm
+  detection and the correct bus/address.
 
 - `wifi-update.sh` — updates a robot's wifi connection, in one of two modes:
 
