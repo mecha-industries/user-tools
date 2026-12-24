@@ -89,13 +89,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-forward_signal() {
-    if [ -n "${TOOL_PID:-}" ]; then
-        kill -"$1" "$TOOL_PID" 2>/dev/null || :
-    fi
+forward_term() {
+    cleanup
+    exit 143
 }
-trap 'forward_signal INT' INT
-trap 'forward_signal TERM' TERM
+
+trap : INT
+trap forward_term TERM
 
 URL="$BASE_URL/$TOOLS_REF/scripts/tools/robot/$FILE"
 DEST="$TMP_DIR/$FILE"
@@ -123,14 +123,18 @@ if ( : < /dev/tty ) 2>/dev/null; then
 fi
 
 if [ "$HAVE_TTY" = 1 ]; then
-    "$INTERP" "$DEST" "$@" < /dev/tty &
+    if "$INTERP" "$DEST" "$@" < /dev/tty; then
+        EXIT_CODE=0
+    else
+        EXIT_CODE=$?
+    fi
 else
-    "$INTERP" "$DEST" "$@" &
+    if "$INTERP" "$DEST" "$@"; then
+        EXIT_CODE=0
+    else
+        EXIT_CODE=$?
+    fi
 fi
-TOOL_PID=$!
-
-wait "$TOOL_PID"
-EXIT_CODE=$?
 exit "$EXIT_CODE"
 }
 
