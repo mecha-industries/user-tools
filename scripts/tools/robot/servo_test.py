@@ -75,6 +75,9 @@ class PwmChannel:
             if e.errno == 16:
                 raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} is busy - another process already has it exported")
             raise PwmError(f"failed to start pwmchip{self.chip}/pwm{self.channel}: {e}")
+        except BaseException:
+            self._undo_partial_start()
+            raise
 
     def _undo_partial_start(self):
         if self._we_enabled:
