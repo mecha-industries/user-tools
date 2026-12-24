@@ -27,6 +27,19 @@ class PwmChannel:
         self.chip_path = Path(f"/sys/class/pwm/pwmchip{chip}")
         self.channel_path = self.chip_path / f"pwm{channel}"
         self.started = False
+        self._we_exported = False
+        self._we_enabled = False
+
+    def _retry_write(self, path, value):
+        last_err = None
+        for _ in range(20):
+            try:
+                path.write_text(value)
+                return
+            except PermissionError as e:
+                last_err = e
+                time.sleep(0.05)
+        raise last_err
 
     def start(self):
         if not self.chip_path.exists():
@@ -39,25 +52,46 @@ class PwmChannel:
         try:
             if not self.channel_path.exists():
                 (self.chip_path / "export").write_text(str(self.channel))
+                self._we_exported = True
                 for _ in range(50):
                     if self.channel_path.exists():
                         break
                     time.sleep(0.01)
                 else:
                     raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} did not appear after export")
-            (self.channel_path / "period").write_text(str(PERIOD_NS))
-            (self.channel_path / "duty_cycle").write_text("0")
-            (self.channel_path / "enable").write_text("1")
+            self._retry_write(self.channel_path / "period", str(PERIOD_NS))
+            self._retry_write(self.channel_path / "duty_cycle", "0")
+            self._retry_write(self.channel_path / "enable", "1")
+            self._we_enabled = True
             self.started = True
         except PermissionError:
+            self._undo_partial_start()
             raise PwmError(
                 f"permission denied accessing pwmchip{self.chip}/pwm{self.channel}. "
                 "Add your user to the gpio group and re-login: sudo usermod -aG gpio $USER"
             )
         except OSError as e:
+            self._undo_partial_start()
             if e.errno == 16:
                 raise PwmError(f"pwm{self.channel} on pwmchip{self.chip} is busy - another process already has it exported")
             raise PwmError(f"failed to start pwmchip{self.chip}/pwm{self.channel}: {e}")
+        except BaseException:
+            self._undo_partial_start()
+            raise
+
+    def _undo_partial_start(self):
+        if self._we_enabled:
+            try:
+                (self.channel_path / "enable").write_text("0")
+            except OSError:
+                pass
+            self._we_enabled = False
+        if self._we_exported:
+            try:
+                (self.chip_path / "unexport").write_text(str(self.channel))
+            except OSError:
+                pass
+            self._we_exported = False
 
     def set_pulse_us(self, pulse_us: int):
         (self.channel_path / "duty_cycle").write_text(str(pulse_us * 1000))
@@ -70,11 +104,26 @@ class PwmChannel:
         except OSError:
             pass
         finally:
-            try:
-                (self.chip_path / "unexport").write_text(str(self.channel))
-            except OSError:
-                pass
+            if self._we_exported:
+                try:
+                    (self.chip_path / "unexport").write_text(str(self.channel))
+                except OSError:
+                    pass
             self.started = False
+            self._we_enabled = False
+
+
+def start_channels(channels):
+    started = []
+    try:
+        for ch in channels:
+            ch.start()
+            started.append(ch)
+    except PwmError:
+        for ch in started:
+            ch.stop()
+        raise
+    return started
 
 
 def parse_channel(spec: str):
@@ -104,15 +153,10 @@ def main():
         sys.exit(1)
 
     channels = [PwmChannel(chip, channel) for chip, channel in args.channels]
-    started = []
     try:
-        for ch in channels:
-            ch.start()
-            started.append(ch)
+        channels = start_channels(channels)
     except PwmError as e:
         print(f"error: {e}", file=sys.stderr)
-        for ch in started:
-            ch.stop()
         sys.exit(1)
 
     def move(us):
