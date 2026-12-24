@@ -113,6 +113,19 @@ class PwmChannel:
             self._we_enabled = False
 
 
+def start_channels(channels):
+    started = []
+    try:
+        for ch in channels:
+            ch.start()
+            started.append(ch)
+    except PwmError:
+        for ch in started:
+            ch.stop()
+        raise
+    return started
+
+
 def parse_channel(spec: str):
     chip, channel = spec.split(":")
     return int(chip), int(channel)
@@ -140,15 +153,10 @@ def main():
         sys.exit(1)
 
     channels = [PwmChannel(chip, channel) for chip, channel in args.channels]
-    started = []
     try:
-        for ch in channels:
-            ch.start()
-            started.append(ch)
+        channels = start_channels(channels)
     except PwmError as e:
         print(f"error: {e}", file=sys.stderr)
-        for ch in started:
-            ch.stop()
         sys.exit(1)
 
     def move(us):

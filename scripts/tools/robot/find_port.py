@@ -39,6 +39,12 @@ def macos_ports():
     return ports
 
 
+def diff_ports(before, after):
+    vanished = [p for p in before if p not in after]
+    appeared = [p for p in after if p not in before]
+    return vanished, appeared
+
+
 def list_ports():
     if sys.platform.startswith("linux"):
         return linux_ports()
@@ -167,8 +173,7 @@ def main():
 
     time.sleep(0.5)
     after = list_ports()
-    vanished = [p for p in before if p not in after]
-    appeared = [p for p in after if p not in before]
+    vanished, appeared = diff_ports(before, after)
 
     if len(vanished) == 1 and not appeared:
         print(f"\nFound it: {vanished[0]}")

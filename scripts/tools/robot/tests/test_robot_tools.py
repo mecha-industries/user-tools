@@ -1,7 +1,9 @@
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROBOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,28 +22,30 @@ find_port = load_module("find_port.py", "robot_find_port")
 imu_test = load_module("imu-test.py", "robot_imu_test")
 servo_test = load_module("servo_test.py", "robot_servo_test")
 servo_calibrate = load_module("servo_calibrate.py", "robot_servo_calibrate")
+find_cameras = load_module("find_cameras.py", "robot_find_cameras")
+robot_info = load_module("robot_info.py", "robot_robot_info")
 
 
 class TestPortDiffing(unittest.TestCase):
     def test_single_port_vanished_is_detected(self):
-        before = ["/dev/ttyUSB0", "/dev/ttyUSB1"]
-        after = ["/dev/ttyUSB0"]
-        vanished = [p for p in before if p not in after]
-        appeared = [p for p in after if p not in before]
+        vanished, appeared = find_port.diff_ports(["/dev/ttyUSB0", "/dev/ttyUSB1"], ["/dev/ttyUSB0"])
         self.assertEqual(vanished, ["/dev/ttyUSB1"])
         self.assertEqual(appeared, [])
 
     def test_no_change_detected(self):
-        before = ["/dev/ttyUSB0"]
-        after = ["/dev/ttyUSB0"]
-        vanished = [p for p in before if p not in after]
+        vanished, appeared = find_port.diff_ports(["/dev/ttyUSB0"], ["/dev/ttyUSB0"])
         self.assertEqual(vanished, [])
+        self.assertEqual(appeared, [])
 
     def test_multiple_vanished_is_ambiguous(self):
-        before = ["/dev/ttyUSB0", "/dev/ttyUSB1"]
-        after = []
-        vanished = [p for p in before if p not in after]
+        vanished, appeared = find_port.diff_ports(["/dev/ttyUSB0", "/dev/ttyUSB1"], [])
         self.assertEqual(len(vanished), 2)
+        self.assertEqual(appeared, [])
+
+    def test_new_port_appeared_instead_of_vanishing(self):
+        vanished, appeared = find_port.diff_ports(["/dev/ttyUSB0"], ["/dev/ttyUSB0", "/dev/ttyUSB1"])
+        self.assertEqual(vanished, [])
+        self.assertEqual(appeared, ["/dev/ttyUSB1"])
 
     def test_macos_ports_exclude_bluetooth_and_debug(self):
         with mock.patch.object(find_port.glob, "glob", return_value=[
@@ -81,27 +85,140 @@ class TestPwmCleanupOnFailedStart(unittest.TestCase):
         chan2 = mock.Mock()
         chan2.start.side_effect = servo_test.PwmError("busy")
 
-        channels = [chan1, chan2]
-        started = []
-        failed = False
-        try:
-            for ch in channels:
-                ch.start()
-                started.append(ch)
-        except servo_test.PwmError:
-            failed = True
-            for ch in started:
-                ch.stop()
+        with self.assertRaises(servo_test.PwmError):
+            servo_test.start_channels([chan1, chan2])
 
-        self.assertTrue(failed)
-        self.assertEqual(started, [chan1])
         chan1.stop.assert_called_once()
+        chan2.stop.assert_not_called()
+
+    def test_all_channels_start_when_none_fail(self):
+        chan1 = mock.Mock()
+        chan2 = mock.Mock()
+        started = servo_test.start_channels([chan1, chan2])
+        self.assertEqual(started, [chan1, chan2])
+        chan1.stop.assert_not_called()
         chan2.stop.assert_not_called()
 
     def test_stop_before_start_is_a_noop(self):
         channel = servo_calibrate.PwmChannel(chip=0, channel=0)
         self.assertFalse(channel.started)
         channel.stop()
+
+
+def _make_fake_channel(module, chip_dir, chip=0, channel=0, pre_exported=False):
+    (chip_dir / "export").write_text("")
+    (chip_dir / "unexport").write_text("")
+    ch = module.PwmChannel(chip, channel)
+    ch.chip_path = chip_dir
+    ch.channel_path = chip_dir / f"pwm{channel}"
+    if pre_exported:
+        ch.channel_path.mkdir()
+        (ch.channel_path / "period").write_text("0")
+        (ch.channel_path / "duty_cycle").write_text("0")
+        (ch.channel_path / "enable").write_text("0")
+    return ch
+
+
+class FakeChannelPath:
+    def __init__(self, real_path, missing_calls):
+        self._real_path = real_path
+        self._missing_calls = missing_calls
+
+    def exists(self):
+        if self._missing_calls > 0:
+            self._missing_calls -= 1
+            return False
+        return True
+
+    def __truediv__(self, other):
+        return self._real_path / other
+
+
+class TestPwmChannelFakeSysfs(unittest.TestCase):
+    def test_start_and_stop_against_already_exported_channel(self):
+        with tempfile.TemporaryDirectory() as td:
+            chip_dir = Path(td) / "pwmchip0"
+            chip_dir.mkdir()
+            ch = _make_fake_channel(servo_test, chip_dir, pre_exported=True)
+            ch.start()
+            self.assertTrue(ch.started)
+            self.assertEqual((ch.channel_path / "enable").read_text(), "1")
+            ch.stop()
+            self.assertFalse(ch.started)
+            self.assertEqual((ch.channel_path / "enable").read_text(), "0")
+            self.assertEqual((chip_dir / "unexport").read_text(), "")
+
+    def test_start_undoes_export_when_channel_never_appears(self):
+        with tempfile.TemporaryDirectory() as td:
+            chip_dir = Path(td) / "pwmchip0"
+            chip_dir.mkdir()
+            ch = _make_fake_channel(servo_test, chip_dir, pre_exported=False)
+            with mock.patch.object(servo_test.time, "sleep"):
+                with self.assertRaises(servo_test.PwmError):
+                    ch.start()
+            self.assertFalse(ch._we_exported)
+            self.assertEqual((chip_dir / "unexport").read_text(), "0")
+            self.assertFalse(ch.started)
+
+    def test_keyboard_interrupt_during_start_undoes_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            chip_dir = Path(td) / "pwmchip0"
+            chip_dir.mkdir()
+            real_pwm_dir = chip_dir / "pwm0"
+            real_pwm_dir.mkdir()
+            (real_pwm_dir / "period").write_text("0")
+            (real_pwm_dir / "duty_cycle").write_text("0")
+            (real_pwm_dir / "enable").write_text("0")
+            (chip_dir / "export").write_text("")
+            (chip_dir / "unexport").write_text("")
+            ch = servo_test.PwmChannel(0, 0)
+            ch.chip_path = chip_dir
+            ch.channel_path = FakeChannelPath(real_pwm_dir, missing_calls=1)
+            ch._retry_write = mock.Mock(side_effect=[None, None, KeyboardInterrupt])
+            with self.assertRaises(KeyboardInterrupt):
+                ch.start()
+            self.assertFalse(ch._we_exported)
+            self.assertFalse(ch._we_enabled)
+            self.assertEqual((chip_dir / "unexport").read_text(), "0")
+
+    def test_retry_write_retries_on_permission_error_then_succeeds(self):
+        ch = servo_test.PwmChannel(0, 0)
+        attempts = {"n": 0}
+        written = []
+
+        class FakeFile:
+            def write_text(self, value):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError()
+                written.append(value)
+
+        with mock.patch.object(servo_test.time, "sleep"):
+            ch._retry_write(FakeFile(), "1")
+        self.assertEqual(written, ["1"])
+        self.assertEqual(attempts["n"], 3)
+
+    def test_retry_write_raises_after_exhausting_retries(self):
+        ch = servo_test.PwmChannel(0, 0)
+
+        class AlwaysDeniedFile:
+            def write_text(self, value):
+                raise PermissionError("denied")
+
+        with mock.patch.object(servo_test.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                ch._retry_write(AlwaysDeniedFile(), "1")
+
+    def test_servo_calibrate_channel_undoes_export_on_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            chip_dir = Path(td) / "pwmchip0"
+            chip_dir.mkdir()
+            ch = _make_fake_channel(servo_calibrate, chip_dir, pre_exported=False)
+            with mock.patch.object(servo_calibrate.time, "sleep"):
+                with self.assertRaises(servo_calibrate.PwmError):
+                    ch.start()
+            self.assertFalse(ch._we_exported)
+            self.assertEqual((chip_dir / "unexport").read_text(), "0")
 
 
 class TestServoCalibrateBounds(unittest.TestCase):
@@ -113,6 +230,115 @@ class TestServoCalibrateBounds(unittest.TestCase):
 
     def test_clamp_refuses_above_maximum(self):
         self.assertEqual(servo_calibrate.clamp_pulse(9000), servo_calibrate.MAX_BOUND_US)
+
+
+class TestFindCamerasUsbRule(unittest.TestCase):
+    def test_is_raspberry_pi_true_for_pi_model(self):
+        with mock.patch.object(find_cameras, "read_text", return_value="Raspberry Pi 4 Model B Rev 1.2"):
+            self.assertTrue(find_cameras.is_raspberry_pi())
+
+    def test_is_raspberry_pi_false_when_no_model_file(self):
+        with mock.patch.object(find_cameras, "read_text", return_value=None):
+            self.assertFalse(find_cameras.is_raspberry_pi())
+
+    def test_is_usb_video_device_true_for_usb_path(self):
+        with mock.patch.object(
+            find_cameras.os.path, "realpath", return_value="/sys/devices/platform/xhci/usb1/1-1/1-1:1.0/video4linux/video0"
+        ):
+            self.assertTrue(find_cameras.is_usb_video_device("video0"))
+
+    def test_is_usb_video_device_false_for_isp_path(self):
+        with mock.patch.object(
+            find_cameras.os.path, "realpath", return_value="/sys/devices/platform/rp1/1f00110000.csi/video4linux/video0"
+        ):
+            self.assertFalse(find_cameras.is_usb_video_device("video0"))
+
+    def test_linux_csi_cameras_skips_check_when_not_raspberry_pi(self):
+        warnings = []
+        with mock.patch.object(find_cameras, "is_raspberry_pi", return_value=False), mock.patch.object(
+            find_cameras.shutil, "which"
+        ) as which_mock:
+            result = find_cameras.linux_csi_cameras(warnings)
+        self.assertEqual(result, [])
+        self.assertEqual(warnings, [])
+        which_mock.assert_not_called()
+
+    def test_linux_csi_cameras_warns_when_raspberry_pi_missing_rpicam(self):
+        warnings = []
+        with mock.patch.object(find_cameras, "is_raspberry_pi", return_value=True), mock.patch.object(
+            find_cameras.shutil, "which", return_value=None
+        ):
+            result = find_cameras.linux_csi_cameras(warnings)
+        self.assertEqual(result, [])
+        self.assertEqual(len(warnings), 1)
+
+
+class TestRobotInfoPrivacyAndAccuracy(unittest.TestCase):
+    def test_group_membership_uses_getgroups_not_getlogin(self):
+        fake_gid = 9999
+        with mock.patch.object(robot_info.os, "getgroups", return_value=[fake_gid]), mock.patch.object(
+            robot_info.grp,
+            "getgrnam",
+            side_effect=lambda n: mock.Mock(gr_gid=fake_gid if n == "gpio" else fake_gid + 1),
+        ):
+            result = robot_info.group_membership()
+        self.assertEqual(result["gpio"], "member")
+        self.assertIn("not a member", result["i2c"])
+
+    def test_group_membership_does_not_call_getlogin(self):
+        with mock.patch.object(robot_info.os, "getlogin", side_effect=AssertionError("must not call getlogin")):
+            robot_info.group_membership()
+
+    def test_device_node_missing_gpio_does_not_suggest_installing_gpiod(self):
+        with mock.patch.object(robot_info.glob, "glob", return_value=[]), mock.patch.object(
+            robot_info, "is_raspberry_pi", return_value=False
+        ):
+            report = robot_info.device_node_report()
+        self.assertNotIn("apt install gpiod", report["gpio"]["fix"])
+
+    def test_device_node_pi_config_hint_only_shown_on_pi(self):
+        with mock.patch.object(robot_info.glob, "glob", return_value=[]), mock.patch.object(
+            robot_info, "is_raspberry_pi", return_value=False
+        ):
+            report = robot_info.device_node_report()
+        self.assertNotIn("config.txt", report["i2c"]["fix"])
+
+    def test_device_node_pi_config_hint_shown_on_pi(self):
+        with mock.patch.object(robot_info.glob, "glob", return_value=[]), mock.patch.object(
+            robot_info, "is_raspberry_pi", return_value=True
+        ):
+            report = robot_info.device_node_report()
+        self.assertIn("config.txt", report["i2c"]["fix"])
+
+    def test_one_unreadable_node_does_not_mark_whole_bus_inaccessible(self):
+        with mock.patch.object(
+            robot_info.glob, "glob", return_value=["/dev/i2c-1", "/dev/i2c-20"]
+        ), mock.patch.object(robot_info.os, "access", side_effect=lambda path, mode: path == "/dev/i2c-1"):
+            report = robot_info.device_node_report()
+        self.assertTrue(report["i2c"]["accessible"])
+        self.assertIn("i2c-20", report["i2c"]["fix"])
+
+    def test_camera_count_only_counts_usb_video_devices(self):
+        with mock.patch.object(robot_info.os.path, "isdir", return_value=True), mock.patch.object(
+            robot_info.os, "listdir", return_value=["video0", "video1"]
+        ), mock.patch.object(robot_info, "read_text", return_value="0"), mock.patch.object(
+            robot_info, "is_usb_video_device", side_effect=lambda n: n == "video0"
+        ):
+            self.assertEqual(robot_info.camera_count(), 1)
+
+    def test_macos_serial_ports_do_not_leak_device_serial_numbers(self):
+        with mock.patch.object(
+            robot_info.glob, "glob", return_value=["/dev/cu.usbserial-AB0JUL2C"]
+        ), mock.patch.object(robot_info.sys, "platform", "darwin"):
+            ports = robot_info.usb_serial_ports()
+        self.assertNotIn("AB0JUL2C", "".join(ports))
+        self.assertEqual(len(ports), 1)
+
+    def test_tool_report_does_not_leak_absolute_paths(self):
+        with mock.patch.object(robot_info.shutil, "which", return_value="/home/alice/.local/bin/ffmpeg"):
+            report = robot_info.tool_report()
+        for value in report.values():
+            self.assertNotIn("/", value)
 
 
 if __name__ == "__main__":
