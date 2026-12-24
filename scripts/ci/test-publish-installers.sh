@@ -278,7 +278,7 @@ test_missing_token() {
     workdir=$(mktemp -d)
     cp "$repo_root/scripts/install.sh" "$workdir/install.sh"
 
-    out=$(cd "$workdir" && API_BASE="http://127.0.0.1:1" MECHA10_RELEASE_TOKEN= timeout 10 bash "$publish_script" install.sh 2>&1)
+    out=$(cd "$workdir" && API_BASE="http://127.0.0.1:1" MECHA10_RELEASE_TOKEN='' timeout 10 bash "$publish_script" install.sh 2>&1)
     status=$?
     if [ "$status" -ne 0 ] && echo "$out" | grep -q "MECHA10_RELEASE_TOKEN is not set"; then
         pass "missing-token: checked before any network call (unreachable API_BASE never mattered)"

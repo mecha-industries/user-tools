@@ -19,6 +19,7 @@ fail() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1"; }
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 check_script="$repo_root/scripts/ci/check-installers.sh"
 
+# shellcheck disable=SC2016 # fixture text, not meant to expand here
 VALID_BODY='#!/bin/sh
 MECHA10_API_URL="${MECHA10_API_URL:-https://mecha.industries/api}"
 MECHA10_INSTALL_DIR="${MECHA10_INSTALL_DIR:-$HOME/.local/bin}"
@@ -85,6 +86,7 @@ main "$@"
 }
 
 test_sources_other_file() {
+    # shellcheck disable=SC2016 # fixture text, not meant to expand here
     content='#!/bin/sh
 . "$HOME/.mecha10-lib.sh"
 main() { :; }

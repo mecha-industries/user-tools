@@ -51,6 +51,7 @@ skip() {
 # The only line a current installer is allowed to source. Broadened below to
 # also catch `. file`, `. "$VAR/path"` (any var name, not just
 # script_dir/SCRIPT_DIR) and `source file` forms.
+# shellcheck disable=SC2016 # literal text to match against, not an expansion
 ALLOWED_SOURCE_LINE='. "$ENV_FILE"'
 
 check_sources_other_file() {
