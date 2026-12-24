@@ -1,6 +1,6 @@
 # Mecha10 User Tools
 
-[![CI](https://github.com/mecha-industries/user-tools/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mecha-industries/user-tools/actions/workflows/ci.yml) ![License](https://img.shields.io/badge/license-Unknown-blue) ![Last commit](https://img.shields.io/github/last-commit/mecha-industries/user-tools) ![Top language](https://img.shields.io/github/languages/top/mecha-industries/user-tools)
+[![CI](https://github.com/mecha-industries/user-tools/actions/workflows/pr.yml/badge.svg?branch=main)](https://github.com/mecha-industries/user-tools/actions/workflows/pr.yml) ![License](https://img.shields.io/badge/license-Unknown-blue) ![Last commit](https://img.shields.io/github/last-commit/mecha-industries/user-tools) ![Top language](https://img.shields.io/github/languages/top/mecha-industries/user-tools)
 
 Public distribution repository for Mecha10 CLI and Launcher binaries.
 
@@ -38,6 +38,12 @@ cp .env.template .env
 
 Then pass it via `--env-file .env` to any script that supports it (`install-launcher.sh
 --mode ssh`, `wifi-update.sh --mode ssh`) instead of repeating flags on the command line.
+
+`scripts/install.sh` and `scripts/install-launcher.sh` are self-contained — no sourced
+helpers — because they're served live at `https://mecha.industries/api/install.sh` and
+`/api/install-launcher.sh` for `curl | sh`. `scripts/ci/check-installers.sh` gates every PR and
+push to main; on a push to main that actually changes one of these files,
+`.github/workflows/deploy-installers.yml` publishes the new copy to that API.
 
 ## CLI Installation
 
