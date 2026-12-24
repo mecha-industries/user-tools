@@ -31,7 +31,18 @@ def read_text(path):
         return None
 
 
-NON_CAPTURE_NAME_MARKERS = ("codec", "isp", "bcm2835-isp", "bcm2835-codec")
+def is_raspberry_pi():
+    model = read_text("/proc/device-tree/model")
+    return model is not None and "raspberry pi" in model.lower()
+
+
+def is_usb_video_device(name):
+    device_link = f"/sys/class/video4linux/{name}/device"
+    try:
+        real = os.path.realpath(device_link)
+    except OSError:
+        return False
+    return "/usb" in real
 
 
 def linux_usb_cameras():
@@ -45,9 +56,9 @@ def linux_usb_cameras():
         index = read_text(index_path)
         if index is not None and index != "0":
             continue
-        cap_name = read_text(os.path.join(video_dir, name, "name")) or "unknown"
-        if any(marker in cap_name.lower() for marker in NON_CAPTURE_NAME_MARKERS):
+        if not is_usb_video_device(name):
             continue
+        cap_name = read_text(os.path.join(video_dir, name, "name")) or "unknown"
         stable = None
         by_id_dir = "/dev/v4l/by-id"
         if os.path.isdir(by_id_dir):
@@ -62,6 +73,8 @@ def linux_usb_cameras():
 
 
 def linux_csi_cameras(warnings):
+    if not is_raspberry_pi():
+        return []
     rpicam_hello = shutil.which("rpicam-hello")
     if not rpicam_hello:
         warnings.append("could not check for Pi CSI cameras: rpicam-hello not found - install it: sudo apt install rpicam-apps")
